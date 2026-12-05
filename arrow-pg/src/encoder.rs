@@ -1086,7 +1086,6 @@ mod tests {
             where
                 T: ToSql + ToSqlText + Sized,
             {
-                use postgres_types::ToSql as _;
                 let mut bytes = BytesMut::new();
                 value.to_sql(pg_field.datatype(), &mut bytes).unwrap();
                 self.encoded = bytes.to_vec();
