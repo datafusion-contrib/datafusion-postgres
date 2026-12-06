@@ -30,7 +30,7 @@ futures.workspace = true
 geoarrow = { version = "0.10", optional = true }
 geoarrow-schema = { version = "0.10", optional = true }
 pg_interval = { version = "0.6" }
-pgwire = { workspace = true, default-features = false, features = ["server-api", "pg-ext-types"] }
+pgwire = { workspace = true, default-features = false, features = ["server-api", "pg-ext-types", "pg-type-chrono"] }
 postgres-types.workspace = true
 rust_decimal.workspace = true
 postgis = { version = "0.9", optional = true }
