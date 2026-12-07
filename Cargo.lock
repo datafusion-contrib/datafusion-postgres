@@ -361,7 +361,7 @@ dependencies = [
  "arrow-schema 59.3.0",
  "arrow-select 59.3.0",
  "atoi 2.0.0",
- "base64 0.23.0",
+ "base64",
  "chrono",
  "comfy-table 7.2.1",
  "half",
@@ -383,7 +383,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "atoi 3.1.1",
- "base64 0.23.0",
+ "base64",
  "chrono",
  "comfy-table 8.0.1",
  "half",
@@ -746,12 +746,6 @@ name = "autocfg"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
-
-[[package]]
-name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -1970,7 +1964,7 @@ checksum = "53044b411082e2c42f536ab25ee29cea34ad4d84436d585a4052d96594e98596"
 dependencies = [
  "arrow 59.3.0",
  "arrow-buffer 59.3.0",
- "base64 0.23.0",
+ "base64",
  "chrono",
  "chrono-tz",
  "datafusion-common 55.3.0",
@@ -1999,7 +1993,7 @@ dependencies = [
  "arrow 60.2.0",
  "arrow-buffer 60.2.0",
  "arrow-select 60.2.0",
- "base64 0.23.0",
+ "base64",
  "blake2",
  "blake3",
  "chrono",
@@ -4148,7 +4142,7 @@ dependencies = [
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
- "base64 0.23.0",
+ "base64",
  "brotli",
  "bytes",
  "chrono",
@@ -4215,7 +4209,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "458e52c23e4afe5f0667263ffdd15207bcc5b8499cc0fab56967c9f7aa9d509a"
 dependencies = [
  "async-trait",
- "base64 0.23.0",
+ "base64",
  "bytes",
  "chrono",
  "derive-new",
@@ -4381,11 +4375,11 @@ dependencies = [
 
 [[package]]
 name = "postgres-protocol"
-version = "0.6.12"
+version = "0.6.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "byteorder",
  "bytes",
  "fallible-iterator",
@@ -4399,9 +4393,9 @@ dependencies = [
 
 [[package]]
 name = "postgres-types"
-version = "0.2.14"
+version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
+checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
 dependencies = [
  "array-init",
  "bytes",
