@@ -799,25 +799,28 @@ impl SqlStatementRewriteRule for StripCollate {
     }
 }
 
-/// Rewrite Postgres `OPERATOR(schema.name)` call syntax to the bare operator.
+/// Rewrite Postgres `OPERATOR(schema.name)` syntax to the bare builtin operator.
 ///
-/// Postgres lets clients force an operator's schema with
-/// `lhs OPERATOR(pg_catalog.~) rhs`. sqlparser represents this as a
-/// [`BinaryOperator::PGCustomBinaryOperator`]; DataFusion only understands the
-/// built-in operator variants, so map every `pg_catalog.<regex-op>` we see
-/// back to its builtin form:
+/// Postgres lets clients pin an operator's schema with
+/// `lhs OPERATOR(pg_catalog.=) rhs`, which makes the query immune to a
+/// `search_path` that shadows the operator with a user-defined one. sqlparser
+/// represents this as a [`BinaryOperator::PGCustomBinaryOperator`], which
+/// DataFusion cannot plan, so map every `pg_catalog` operator that has an exact
+/// builtin equivalent back to that builtin form (see
+/// [`pg_catalog_operator_to_builtin`] for the table).
 ///
-/// | pg_catalog name | builtin operator            |
-/// | --------------- | --------------------------- |
-/// | `~`             | `PGRegexMatch`    (`~`)     |
-/// | `~*`            | `PGRegexIMatch`   (`~*`)    |
-/// | `!~`            | `PGRegexNotMatch` (`!~`)    |
-/// | `!~*`           | `PGRegexNotIMatch`(`!~*`)   |
+/// Clients emit this syntax for catalog introspection: psql's `\d` queries use
+/// `OPERATOR(pg_catalog.~)`, and rust-postgres (tokio-postgres >= 0.7.19) looks
+/// up every unknown type OID in `pg_catalog.pg_type` with
+/// `WHERE t.oid OPERATOR(pg_catalog.=) $1` -- so any `prepare` of a statement
+/// whose parameter or result columns use a non-builtin type (e.g. pgvector's
+/// `vector`) runs that lookup first.
 ///
-/// Only the four regex operators are mapped, because those are the ones
-/// clients emit via `OPERATOR(...)` in practice (psql's `\d` queries use
-/// `OPERATOR(pg_catalog.~)`). Any other operator name is left untouched for
-/// DataFusion to report.
+/// The unqualified `OPERATOR(name)` is resolved the same way: Postgres resolves
+/// it through `search_path`, where `pg_catalog` is always searched implicitly
+/// (and first, unless explicitly placed elsewhere), and this server has no
+/// user-defined operators that could shadow it. Any other schema (`OPERATOR(public.=)`)
+/// or operator name is left untouched for DataFusion to report.
 #[derive(Debug)]
 pub struct RewritePgCatalogOperator;
 
@@ -828,24 +831,71 @@ impl VisitorMut for RewritePgCatalogOperatorVisitor {
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         if let Expr::BinaryOp { op, .. } = expr
-            && let BinaryOperator::PGCustomBinaryOperator(ops) = op
-            && ops.first().is_some_and(|s| s == "pg_catalog")
-            && let Some(name) = ops.last().map(String::as_str)
+            && let BinaryOperator::PGCustomBinaryOperator(parts) = op
+            && let Some(name) = pg_catalog_operator_name(parts)
+            && let Some(builtin) = pg_catalog_operator_to_builtin(name)
         {
-            // Map every `OPERATOR(pg_catalog.<regex-op>)` to its builtin form.
-            // Match on the operator name (last segment); the schema is checked
-            // above. Only the four regex ops have a builtin equivalent
-            // DataFusion understands, so any other name is left untouched.
-            *op = match name {
-                "~" => BinaryOperator::PGRegexMatch,
-                "~*" => BinaryOperator::PGRegexIMatch,
-                "!~" => BinaryOperator::PGRegexNotMatch,
-                "!~*" => BinaryOperator::PGRegexNotIMatch,
-                _ => return ControlFlow::Continue(()),
-            };
+            *op = builtin;
         }
         ControlFlow::Continue(())
     }
+}
+
+/// The operator name of a `PGCustomBinaryOperator` when it denotes a
+/// `pg_catalog` operator, i.e. `OPERATOR(<name>)` (unqualified) or
+/// `OPERATOR([<catalog>.]pg_catalog.<name>)`. `None` for any other schema.
+fn pg_catalog_operator_name(parts: &[String]) -> Option<&str> {
+    match parts {
+        [name] => Some(name),
+        [.., schema, name] if schema == "pg_catalog" => Some(name),
+        _ => None,
+    }
+}
+
+/// The builtin [`BinaryOperator`] DataFusion plans for a `pg_catalog` operator
+/// name, when the two are semantically identical. `None` otherwise.
+///
+/// Only operators with a type-independent, exact builtin counterpart are
+/// listed; the array/range/JSON/geometric operators (`&&`, `@>`, `<@`, `->`,
+/// `<->`, ...) have no DataFusion equivalent and are left for DataFusion to
+/// report. Note sqlparser lexes `!=` as `Token::Neq`, whose text is `<>`, so
+/// `!=` can only ever arrive here as `<>`.
+fn pg_catalog_operator_to_builtin(name: &str) -> Option<BinaryOperator> {
+    Some(match name {
+        // Comparison
+        "=" => BinaryOperator::Eq,
+        "<>" => BinaryOperator::NotEq,
+        "<" => BinaryOperator::Lt,
+        "<=" => BinaryOperator::LtEq,
+        ">" => BinaryOperator::Gt,
+        ">=" => BinaryOperator::GtEq,
+        // Arithmetic (pg_catalog `^` is exponentiation, not XOR)
+        "+" => BinaryOperator::Plus,
+        "-" => BinaryOperator::Minus,
+        "*" => BinaryOperator::Multiply,
+        "/" => BinaryOperator::Divide,
+        "%" => BinaryOperator::Modulo,
+        "^" => BinaryOperator::PGExp,
+        // Bitwise (`#` is XOR; the shifts are `<<` / `>>`)
+        "&" => BinaryOperator::BitwiseAnd,
+        "|" => BinaryOperator::BitwiseOr,
+        "#" => BinaryOperator::PGBitwiseXor,
+        "<<" => BinaryOperator::PGBitwiseShiftLeft,
+        ">>" => BinaryOperator::PGBitwiseShiftRight,
+        // Concatenation
+        "||" => BinaryOperator::StringConcat,
+        // Pattern matching (`~~` and friends are pg_catalog's internal names
+        // for LIKE, just as `~` is its name for regex match)
+        "~" => BinaryOperator::PGRegexMatch,
+        "~*" => BinaryOperator::PGRegexIMatch,
+        "!~" => BinaryOperator::PGRegexNotMatch,
+        "!~*" => BinaryOperator::PGRegexNotIMatch,
+        "~~" => BinaryOperator::PGLikeMatch,
+        "~~*" => BinaryOperator::PGILikeMatch,
+        "!~~" => BinaryOperator::PGNotLikeMatch,
+        "!~~*" => BinaryOperator::PGNotILikeMatch,
+        _ => return None,
+    })
 }
 
 impl SqlStatementRewriteRule for RewritePgCatalogOperator {
@@ -1489,26 +1539,89 @@ mod tests {
     fn test_rewrite_pg_catalog_operator() {
         let rules: Vec<Arc<dyn SqlStatementRewriteRule>> = vec![Arc::new(RewritePgCatalogOperator)];
 
-        // All four pg_catalog regex operators map to their builtin forms.
+        // Every pg_catalog operator with an exact builtin equivalent is mapped
+        // to the bare spelling of that builtin.
+        for (name, builtin) in [
+            ("=", "="),
+            ("<>", "<>"),
+            ("<", "<"),
+            ("<=", "<="),
+            (">", ">"),
+            (">=", ">="),
+            ("+", "+"),
+            ("-", "-"),
+            ("*", "*"),
+            ("/", "/"),
+            ("%", "%"),
+            ("^", "^"),
+            ("&", "&"),
+            ("|", "|"),
+            ("#", "#"),
+            ("<<", "<<"),
+            (">>", ">>"),
+            ("||", "||"),
+            ("~", "~"),
+            ("~*", "~*"),
+            ("!~", "!~"),
+            ("!~*", "!~*"),
+            ("~~", "~~"),
+            ("~~*", "~~*"),
+            ("!~~", "!~~"),
+            ("!~~*", "!~~*"),
+        ] {
+            assert_rewrite!(
+                &rules,
+                &format!("SELECT a OPERATOR(pg_catalog.{name}) b"),
+                format!("SELECT a {builtin} b")
+            );
+        }
+
+        // The unqualified `OPERATOR(name)` (resolved through search_path, where
+        // pg_catalog is implicitly searched) and the catalog-qualified
+        // `OPERATOR(db.pg_catalog.name)` spellings denote the same operators.
+        assert_rewrite!(&rules, "SELECT 1 OPERATOR(=) 1", "SELECT 1 = 1");
         assert_rewrite!(
             &rules,
-            "SELECT 'a' OPERATOR(pg_catalog.~) 'b'",
-            "SELECT 'a' ~ 'b'"
+            "SELECT 1 OPERATOR(datafusion.pg_catalog.=) 1",
+            "SELECT 1 = 1"
+        );
+
+        // Operators outside pg_catalog, and pg_catalog operators without a
+        // builtin DataFusion equivalent, are left untouched for DataFusion to
+        // report.
+        assert_rewrite!(
+            &rules,
+            "SELECT 1 OPERATOR(public.=) 1",
+            "SELECT 1 OPERATOR(public.=) 1"
         );
         assert_rewrite!(
             &rules,
-            "SELECT 'a' OPERATOR(pg_catalog.~*) 'b'",
-            "SELECT 'a' ~* 'b'"
+            "SELECT 1 OPERATOR(pg_catalog.<->) 1",
+            "SELECT 1 OPERATOR(pg_catalog.<->) 1"
         );
         assert_rewrite!(
             &rules,
-            "SELECT 'a' OPERATOR(pg_catalog.!~) 'b'",
-            "SELECT 'a' !~ 'b'"
+            "SELECT 1 OPERATOR(pg_catalog.&&) 1",
+            "SELECT 1 OPERATOR(pg_catalog.&&) 1"
         );
         assert_rewrite!(
             &rules,
-            "SELECT 'a' OPERATOR(pg_catalog.!~*) 'b'",
-            "SELECT 'a' !~* 'b'"
+            "SELECT 1 OPERATOR(pg_catalog.^@) 1",
+            "SELECT 1 OPERATOR(pg_catalog.^@) 1"
+        );
+
+        // The catalog lookups tokio-postgres (>= 0.7.19) issues from `prepare`
+        // for every unknown type OID: `=` must rewrite in JOIN conditions and
+        // WHERE alike, and `>` in a predicate.
+        assert_rewrite!(
+            &rules,
+            "SELECT t.typname, t.typtype, t.typelem, r.rngsubtype, t.typbasetype, n.nspname, t.typrelid FROM pg_catalog.pg_type t LEFT OUTER JOIN pg_catalog.pg_range r ON r.rngtypid OPERATOR(pg_catalog.=) t.oid INNER JOIN pg_catalog.pg_namespace n ON t.typnamespace OPERATOR(pg_catalog.=) n.oid WHERE t.oid OPERATOR(pg_catalog.=) $1",
+            "SELECT t.typname, t.typtype, t.typelem, r.rngsubtype, t.typbasetype, n.nspname, t.typrelid FROM pg_catalog.pg_type t LEFT OUTER JOIN pg_catalog.pg_range r ON r.rngtypid = t.oid INNER JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = $1"
+        );
+        assert_rewrite!(
+            &rules,
+            "SELECT attname, atttypid FROM pg_catalog.pg_attribute WHERE attrelid OPERATOR(pg_catalog.=) $1 AND NOT attisdropped AND attnum OPERATOR(pg_catalog.>) 0 ORDER BY attnum",
+            "SELECT attname, atttypid FROM pg_catalog.pg_attribute WHERE attrelid = $1 AND NOT attisdropped AND attnum > 0 ORDER BY attnum"
         );
 
         // The original psql \d shape: OPERATOR + COLLATE together. The operator
