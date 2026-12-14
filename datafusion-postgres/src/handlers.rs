@@ -298,18 +298,13 @@ impl ExtendedQueryHandler for DfSessionService {
                 .clone()
                 .replace_params_with_values(&param_values)
                 .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-            let optimised = self
-                .session_context
-                .state()
-                .optimize(&plan)
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
 
             let dataframe = {
                 let timeout = client::get_statement_timeout(client);
                 if let Some(timeout_duration) = timeout {
                     tokio::time::timeout(
                         timeout_duration,
-                        self.session_context.execute_logical_plan(optimised),
+                        self.session_context.execute_logical_plan(plan),
                     )
                     .await
                     .map_err(|_| {
@@ -322,7 +317,7 @@ impl ExtendedQueryHandler for DfSessionService {
                     .map_err(|e| PgWireError::ApiError(Box::new(e)))?
                 } else {
                     self.session_context
-                        .execute_logical_plan(optimised)
+                        .execute_logical_plan(plan)
                         .await
                         .map_err(|e| PgWireError::ApiError(Box::new(e)))?
                 }
