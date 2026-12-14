@@ -269,8 +269,7 @@ async fn execute_set_statement(
         .statement_to_plan(datafusion::sql::parser::Statement::Statement(Box::new(
             statement,
         )))
-        .await
-        .and_then(|logical_plan| state.optimize(&logical_plan))?;
+        .await?;
 
     session_context
         .execute_logical_plan(logical_plan)
