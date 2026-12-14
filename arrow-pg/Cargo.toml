@@ -22,7 +22,7 @@ postgis = ["postgres-types/with-geo-types-0_7", "dep:geoarrow", "dep:geoarrow-sc
 
 [dependencies]
 arrow = { workspace = true, optional = true }
-arrow-schema = { workspace = true}
+arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
 bytes.workspace = true
 chrono.workspace = true
 datafusion = { workspace = true, optional = true }
