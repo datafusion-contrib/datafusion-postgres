@@ -11,7 +11,8 @@
 //!   position (projection, `WHERE`, `ORDER BY`, subqueries, ...).
 //! * [`PgVectorInsertHook`] -- a [`QueryHook`] that rewrites
 //!   `INSERT ... VALUES ('[1,2,3]')` string literals into `ARRAY[...]` for
-//!   `vector(n)` columns, which need the target table's schema.
+//!   `vector(n)` and `halfvec(n)` columns, which need the target table's
+//!   schema.
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ use pgwire::api::ClientInfo;
 use pgwire::api::results::Response;
 use pgwire::error::{PgWireError, PgWireResult};
 
+use crate::arrow_pg::datatypes::PgVectorKind;
 use crate::arrow_pg::datatypes::df::parse_vector_text;
 use crate::hooks::{HookClient, QueryHook};
 
@@ -116,15 +118,16 @@ impl ExprPlanner for PgVectorExprPlanner {
     }
 }
 
-/// True when `data_type` is a float vector list (`List(Float32)` /
-/// `FixedSizeList(Float32, n)`).
+/// True when `data_type` is the element type of a pgvector type.
+fn is_vector_element(data_type: &DataType) -> bool {
+    PgVectorKind::ALL
+        .iter()
+        .any(|kind| &kind.element_type() == data_type)
+}
+
+/// True when `data_type` is a float vector list, as a pgvector column is.
 fn is_float_list(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::FixedSizeList(field, _) | DataType::List(field) => {
-            field.data_type() == &DataType::Float32
-        }
-        _ => false,
-    }
+    vector_dimension(data_type).is_some()
 }
 
 /// The UTF-8 text of a string scalar literal, if it is one.
@@ -151,10 +154,10 @@ fn parse_vector_list(text: &str) -> Option<ScalarValue> {
 }
 
 /// Normalize an operator operand: turn a pgvector string literal (`'[1,2,3]'`)
-/// or a cast of one (`'[1,2,3]'::vector`) into an `ARRAY[...]`-style list
-/// literal. Anything else is returned unchanged.
+/// or a cast of one (`'[1,2,3]'::vector`, `'[1,2,3]'::halfvec`) into an
+/// `ARRAY[...]`-style list literal. Anything else is returned unchanged.
 fn coerce_vector_operand(expr: Expr) -> Expr {
-    // `'[1,2,3]'::vector` -- the cast target is a float list.
+    // `'[1,2,3]'::vector` -- the cast target is a float vector list.
     if let Expr::Cast(cast) = expr {
         if is_float_list(cast.field.data_type())
             && let Expr::Literal(scalar, _) = cast.expr.as_ref()
@@ -243,7 +246,7 @@ impl QueryHook for PgVectorInsertHook {
 }
 
 /// Rewrite the pgvector string literals of an `INSERT ... VALUES` statement so
-/// DataFusion can write them into `vector` columns.
+/// DataFusion can write them into pgvector (`vector`, `halfvec`) columns.
 ///
 /// Returns `true` if any value was rewritten. When the target table cannot be
 /// resolved, no column is a vector column, or no value parses as a vector
@@ -331,17 +334,15 @@ async fn rewrite_insert(session_context: &SessionContext, statement: &mut Statem
     changed
 }
 
-/// The Arrow [`DataType`] of a pgvector `vector` column, if `field_type` is one.
+/// The dimension of a pgvector column, if `field_type` is one.
 ///
 /// `Some(Some(n))` for `vector(n)` (`FixedSizeList(Float32, n)`),
-/// `Some(None)` for a dimension-less `vector` (`List(Float32)`), `None`
-/// otherwise.
+/// `Some(None)` for a dimension-less `vector` (`List(Float32)`), and the same
+/// for `halfvec` with `Float16` elements; `None` otherwise.
 fn vector_dimension(field_type: &DataType) -> Option<Option<i32>> {
     match field_type {
-        DataType::FixedSizeList(field, n) if field.data_type() == &DataType::Float32 => {
-            Some(Some(*n))
-        }
-        DataType::List(field) if field.data_type() == &DataType::Float32 => Some(None),
+        DataType::FixedSizeList(field, n) if is_vector_element(field.data_type()) => Some(Some(*n)),
+        DataType::List(field) if is_vector_element(field.data_type()) => Some(None),
         _ => None,
     }
 }
@@ -367,8 +368,9 @@ fn object_name_to_table_reference(name: &ObjectName) -> datafusion::common::Tabl
     }
 }
 
-/// Return the pgvector literal text carried by `expr` (a bare `'[1,2,3]'` or
-/// `'[1,2,3]'::vector`), or `None` if the expression is not one of those.
+/// Return the pgvector literal text carried by `expr` (a bare `'[1,2,3]'`, or
+/// a cast of one such as `'[1,2,3]'::vector` or `'[1,2,3]'::halfvec`), or
+/// `None` if the expression is not one of those.
 fn vector_literal_text(expr: &SQLExpr) -> Option<String> {
     match expr {
         SQLExpr::Value(ValueWithSpan {
@@ -379,7 +381,7 @@ fn vector_literal_text(expr: &SQLExpr) -> Option<String> {
             expr: inner,
             data_type,
             ..
-        } if datafusion_pg_catalog::sql::is_vector_type(data_type) => {
+        } if datafusion_pg_catalog::sql::vector_kind(data_type).is_some() => {
             if let SQLExpr::Value(ValueWithSpan {
                 value: Value::SingleQuotedString(text),
                 ..
@@ -428,6 +430,7 @@ fn float_literal(value: f32) -> SQLExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Field;
 
     #[test]
     fn parses_vector_literal_floats() {
@@ -446,11 +449,14 @@ mod tests {
 
     #[test]
     fn detects_float_list_columns() {
-        assert!(is_float_list(&DataType::List(std::sync::Arc::new(
-            datafusion::arrow::datatypes::Field::new_list_field(DataType::Float32, true)
+        assert!(is_float_list(&DataType::List(Arc::new(
+            Field::new_list_field(DataType::Float32, true)
         ))));
-        assert!(!is_float_list(&DataType::List(std::sync::Arc::new(
-            datafusion::arrow::datatypes::Field::new_list_field(DataType::Int32, true)
+        assert!(is_float_list(&DataType::List(Arc::new(
+            Field::new_list_field(DataType::Float16, true)
+        ))));
+        assert!(!is_float_list(&DataType::List(Arc::new(
+            Field::new_list_field(DataType::Int32, true)
         ))));
     }
 }

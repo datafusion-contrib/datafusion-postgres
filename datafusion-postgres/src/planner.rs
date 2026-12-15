@@ -76,9 +76,9 @@ pub fn get_inferred_parameter_types(
 ///
 /// * `pg.oid_alias` columns (`pg_type.oid = $1`): report `OID`, not the `INT4`
 ///   the Int32 storage would imply, so drivers can bind their `u32` OID;
-/// * `pg.vector` columns (`INSERT ... VALUES ($1, $2)` into a `vector(n)
-///   column): report the pgvector `vector` type (OID 16385) instead of the
-///   physical `float4[]`, so drivers can binary-encode the vector.
+/// * `pg.vector` columns (`INSERT ... VALUES ($1, $2)` into a `vector(n)` or
+///   `halfvec(n)` column): report the pgvector type instead of the physical
+///   list type, so drivers can binary-encode the vector.
 ///
 /// See the `pg.oid_alias` / `pg.vector` cross-crate contracts in arrow-pg.
 pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
@@ -99,10 +99,10 @@ pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
                     {
                         overrides.insert(id.to_string(), ty);
                     }
-                    // pgvector `vector`
+                    // pgvector types
                     #[cfg(feature = "pgvector")]
-                    if arrow_pg::datatypes::is_pg_vector_field(field) {
-                        overrides.insert(id.to_string(), arrow_pg::datatypes::pg_vector_type());
+                    if let Some(kind) = arrow_pg::datatypes::PgVectorKind::from_field(field) {
+                        overrides.insert(id.to_string(), kind.pg_type());
                     }
                 }
                 Ok(TreeNodeRecursion::Continue)

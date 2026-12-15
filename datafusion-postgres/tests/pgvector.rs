@@ -26,8 +26,10 @@ use datafusion_postgres::auth::AuthManager;
 use datafusion_postgres::testing::MockClient;
 use datafusion_postgres::{ServerOptions, serve};
 
-/// pgvector `vector` type OID (the canonical constant from `arrow-pg`).
-use datafusion_postgres::arrow_pg::datatypes::PG_VECTOR_TYPE_OID as VECTOR_OID;
+/// pgvector type OIDs (the canonical constants from `arrow-pg`).
+use datafusion_postgres::arrow_pg::datatypes::{
+    PG_HALFVEC_TYPE_OID as HALFVEC_OID, PG_VECTOR_TYPE_OID as VECTOR_OID,
+};
 
 /// Register `items(id bigint, embedding vector(3))` as an empty table whose
 /// `embedding` field carries the `pg.vector` metadata.
@@ -434,6 +436,79 @@ fn pgvector_rust_official_client_roundtrip() {
         .expect("distance query should succeed");
     let nearest: i32 = row.get(0);
     assert_eq!(nearest, 3, "nearest row must be the [7,8,9] vector");
+
+    let _ = stop_tx.send(());
+}
+
+/// The `halfvec` counterpart of [`pgvector_rust_official_client_roundtrip`]:
+/// DDL, literal and bound `pgvector::HalfVector` INSERTs, the binary result
+/// decoded back into `HalfVector`, its text form and nearest-neighbour search.
+#[test]
+fn pgvector_rust_official_client_halfvec_roundtrip() {
+    let session_context = SessionContext::new();
+    setup_pg_catalog(
+        &session_context,
+        "datafusion",
+        Arc::new(AuthManager::default()),
+    )
+    .expect("failed to setup pg_catalog");
+
+    let (port, stop_tx) = spawn_server(session_context);
+    let mut client = connect(port);
+
+    client
+        .execute(
+            "CREATE TABLE items (id int PRIMARY KEY, embedding halfvec(3))",
+            &[],
+        )
+        .expect("CREATE TABLE with a halfvec(3) column should succeed");
+
+    let inserted = client
+        .execute(
+            "INSERT INTO items (id, embedding) VALUES (1, '[1,2,3]'), (2, '[4,5,6]')",
+            &[],
+        )
+        .expect("literal halfvec INSERT should succeed");
+    assert_eq!(inserted, 2);
+
+    // The server must advertise the parameter as `halfvec` for the official
+    // client to binary-encode it.
+    let statement = client
+        .prepare("INSERT INTO items (id, embedding) VALUES ($1, $2)")
+        .expect("prepare INSERT with a halfvec parameter should succeed");
+    assert_eq!(statement.params()[1].oid(), HALFVEC_OID);
+    let official_vec = pgvector::HalfVector::from_f32_slice(&[7.0, 8.5, 0.1]);
+    let inserted = client
+        .execute(&statement, &[&3i32, &official_vec])
+        .expect("official pgvector HalfVector parameter INSERT should succeed");
+    assert_eq!(inserted, 1);
+
+    let row = client
+        .query_one("SELECT embedding FROM items WHERE id = 3", &[])
+        .expect("SELECT of the halfvec column should succeed");
+    let decoded: pgvector::HalfVector = row.get(0);
+    assert_eq!(decoded, official_vec, "official HalfVector must round-trip");
+
+    // pgvector prints halfvec elements widened to float4.
+    let messages = client
+        .simple_query("SELECT embedding FROM items WHERE id = 3")
+        .expect("simple query of the halfvec column should succeed");
+    let mut cells = Vec::new();
+    for message in messages {
+        if let postgres::SimpleQueryMessage::Row(row) = message {
+            cells.push(row.get(0).map(str::to_owned));
+        }
+    }
+    assert_eq!(cells, vec![Some("[7,8.5,0.099975586]".to_string())]);
+
+    let row = client
+        .query_one(
+            "SELECT id FROM items ORDER BY embedding <-> '[4,5,6]' LIMIT 1",
+            &[],
+        )
+        .expect("halfvec distance query should succeed");
+    let nearest: i32 = row.get(0);
+    assert_eq!(nearest, 2, "nearest row must be the [4,5,6] halfvec");
 
     let _ = stop_tx.send(());
 }

@@ -16,8 +16,9 @@ default = ["arrow"]
 arrow = ["dep:arrow"]
 datafusion = ["dep:datafusion"]
 # pgvector compatibility: teach the type mapping/encoding layer about the
-# pgvector `vector` wire type. See datafusion-pg-catalog `pgvector` feature.
-pgvector = []
+# pgvector `vector` and `halfvec` wire types. See datafusion-pg-catalog
+# `pgvector` feature.
+pgvector = ["dep:half"]
 postgis = ["postgres-types/with-geo-types-0_7", "dep:geoarrow", "dep:geoarrow-schema", "dep:postgis", "dep:geo-postgis", "pgwire/pg-type-postgis", "dep:geo-traits"]
 
 [dependencies]
@@ -29,6 +30,7 @@ datafusion = { workspace = true, optional = true }
 futures.workspace = true
 geoarrow = { version = "0.10", optional = true }
 geoarrow-schema = { version = "0.10", optional = true }
+half = { version = "2", optional = true }
 pg_interval = { version = "0.6" }
 pgwire = { workspace = true, default-features = false, features = ["server-api", "pg-ext-types", "pg-type-chrono"] }
 postgres-types = { workspace = true, features = ["with-uuid-1"] }
