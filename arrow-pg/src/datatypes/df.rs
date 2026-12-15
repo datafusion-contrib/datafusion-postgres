@@ -2,10 +2,12 @@ use std::iter;
 use std::sync::Arc;
 
 use arrow_schema::IntervalUnit;
+use arrow_schema::extension::Json;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ParamValues;
+use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::prelude::*;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, stream};
@@ -310,6 +312,46 @@ impl<'a> pgwire::types::FromSqlText<'a> for OidParam {
     }
 }
 
+/// A Postgres `json` or `jsonb` parameter decoded as its JSON text.
+#[derive(Debug)]
+struct JsonParam(String);
+
+impl<'a> postgres_types::FromSql<'a> for JsonParam {
+    #[inline]
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        // The binary `jsonb` format is the JSON text prefixed by a version byte,
+        // and `1` is the only version Postgres defines.
+        let text = if *ty == Type::JSONB {
+            let Some((1, text)) = raw.split_first() else {
+                return Err("unsupported jsonb binary format version".into());
+            };
+            text
+        } else {
+            raw
+        };
+        Ok(JsonParam(std::str::from_utf8(text)?.to_owned()))
+    }
+
+    #[inline]
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::JSON | Type::JSONB)
+    }
+}
+
+impl<'a> pgwire::types::FromSqlText<'a> for JsonParam {
+    #[inline]
+    fn from_sql_text(
+        _ty: &Type,
+        input: &'a [u8],
+        _format_options: &FormatOptions,
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(JsonParam(std::str::from_utf8(input)?.to_owned()))
+    }
+}
+
 /// Decode a pgvector `vector` parameter value sent by a client over the wire.
 #[cfg(feature = "pgvector")]
 #[derive(Debug)]
@@ -537,7 +579,8 @@ where
 
     let param_len = portal.parameter_len();
     let mut deserialized_params = Vec::with_capacity(param_len);
-    for i in 0..param_len {
+    let mut params_metadata = vec![None; param_len];
+    for (i, param_metadata) in params_metadata.iter_mut().enumerate() {
         let inferenced_type = inferenced_types.get(i).and_then(|v| v.to_owned());
         let server_type = server_types.get(i).and_then(|t| *t);
         let pg_type = get_pg_type(
@@ -610,6 +653,9 @@ where
                 match inferenced_type {
                     Some(DataType::LargeUtf8) => {
                         deserialized_params.push(ScalarValue::LargeUtf8(value));
+                    }
+                    Some(DataType::Utf8View) => {
+                        deserialized_params.push(ScalarValue::Utf8View(value));
                     }
                     _ => {
                         deserialized_params.push(ScalarValue::Utf8(value));
@@ -767,9 +813,17 @@ where
                 deserialized_params.push(ScalarValue::Utf8(value));
             }
             Type::JSON | Type::JSONB => {
-                let value = portal.parameter::<String>(i, &pg_type)?;
-                // Store JSON as string for now
-                deserialized_params.push(ScalarValue::Utf8(value));
+                let value = portal.parameter::<JsonParam>(i, &pg_type)?;
+                let value = value.map(|JsonParam(text)| text);
+                deserialized_params.push(match inferenced_type {
+                    Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(value),
+                    Some(DataType::Utf8View) => ScalarValue::Utf8View(value),
+                    _ => ScalarValue::Utf8(value),
+                });
+                *param_metadata = Some(
+                    (&Field::new("", DataType::Utf8, true).with_extension_type(Json::default()))
+                        .into(),
+                );
             }
             Type::INTERVAL => {
                 let value = portal.parameter::<Interval>(i, &pg_type)?;
@@ -1137,7 +1191,11 @@ where
     }
 
     Ok(ParamValues::List(
-        deserialized_params.into_iter().map(|p| p.into()).collect(),
+        deserialized_params
+            .into_iter()
+            .zip(params_metadata)
+            .map(|(value, metadata)| ScalarAndMetadata::new(value, metadata))
+            .collect(),
     ))
 }
 
@@ -1145,18 +1203,22 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use arrow::datatypes::DataType;
+    use arrow::datatypes::{DataType, Field};
+    use arrow_schema::extension::Json;
     use bytes::{Bytes, BytesMut};
     use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone};
     use datafusion::{
         arrow::datatypes::{IntervalUnit, TimeUnit},
-        common::ParamValues,
+        common::{ParamValues, metadata::ScalarAndMetadata},
         scalar::ScalarValue,
     };
     use pg_interval::Interval;
     use pgwire::{
         api::{portal::Portal, stmt::StoredStatement},
-        messages::{data::FORMAT_CODE_BINARY, extendedquery::Bind},
+        messages::{
+            data::{FORMAT_CODE_BINARY, FORMAT_CODE_TEXT},
+            extendedquery::Bind,
+        },
     };
     use postgres_types::{ToSql, Type};
     use rust_decimal::Decimal;
@@ -1169,23 +1231,19 @@ mod tests {
         buf.freeze()
     }
 
-    fn make_portal<T: ToSql + Sync>(value: &T, pg_type: Type) -> Portal<&'static str> {
-        let data = encode_param(value, &pg_type);
-        let bind = Bind::new(
-            None,
-            None,
-            vec![FORMAT_CODE_BINARY],
-            vec![Some(data)],
-            vec![],
-        );
+    fn make_raw_portal(data: Option<Bytes>, format: i16, pg_type: Type) -> Portal<&'static str> {
+        let bind = Bind::new(None, None, vec![format], vec![data], vec![]);
         let stmt = StoredStatement::new("id".into(), "s", vec![Some(pg_type)]);
         Portal::try_new(&bind, Arc::new(stmt)).unwrap()
     }
 
+    fn make_portal<T: ToSql + Sync>(value: &T, pg_type: Type) -> Portal<&'static str> {
+        let data = encode_param(value, &pg_type);
+        make_raw_portal(Some(data), FORMAT_CODE_BINARY, pg_type)
+    }
+
     fn make_null_portal(pg_type: Type) -> Portal<&'static str> {
-        let bind = Bind::new(None, None, vec![FORMAT_CODE_BINARY], vec![None], vec![]);
-        let stmt = StoredStatement::new("id".into(), "s", vec![Some(pg_type)]);
-        Portal::try_new(&bind, Arc::new(stmt)).unwrap()
+        make_raw_portal(None, FORMAT_CODE_BINARY, pg_type)
     }
 
     fn get_scalar(result: ParamValues) -> ScalarValue {
@@ -1745,11 +1803,86 @@ mod tests {
         );
     }
 
-    // -- UUID, JSON --
-    // These types don't have FromSql<String> support in pgwire, so they
-    // fall through to the `_` wildcard branch which calls
-    // `portal.parameter::<String>()`. Testing them requires a postgres
-    // round-trip, so we skip unit tests for these.
+    // -- JSON --
+
+    fn get_json_result(
+        portal: &Portal<&'static str>,
+        inferred: Option<&DataType>,
+    ) -> ScalarAndMetadata {
+        let ParamValues::List(list) = deserialize_parameters(portal, &[inferred]).unwrap() else {
+            panic!("expected list");
+        };
+        let [param] = list.try_into().unwrap();
+        let field = param.metadata.as_ref().unwrap().add_to_field(Field::new(
+            "p",
+            param.value.data_type(),
+            true,
+        ));
+        assert!(field.try_extension_type::<Json>().is_ok());
+        param
+    }
+
+    #[test]
+    fn test_json_binary() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(br#"{"a":1}"#)),
+            FORMAT_CODE_BINARY,
+            Type::JSON,
+        );
+        assert_eq!(
+            get_json_result(&portal, None).value,
+            ScalarValue::Utf8(Some(r#"{"a":1}"#.to_string()))
+        );
+    }
+
+    #[test]
+    fn test_jsonb_binary() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"\x01[1, 2]")),
+            FORMAT_CODE_BINARY,
+            Type::JSONB,
+        );
+        assert_eq!(
+            get_json_result(&portal, Some(&DataType::LargeUtf8)).value,
+            ScalarValue::LargeUtf8(Some("[1, 2]".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_jsonb_binary_bad_version() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"\x02[1, 2]")),
+            FORMAT_CODE_BINARY,
+            Type::JSONB,
+        );
+        assert!(deserialize_parameters(&portal, &[None]).is_err());
+    }
+
+    #[test]
+    fn test_jsonb_text() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"null")),
+            FORMAT_CODE_TEXT,
+            Type::JSONB,
+        );
+        assert_eq!(
+            get_json_result(&portal, Some(&DataType::Utf8View)).value,
+            ScalarValue::Utf8View(Some("null".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_json_null() {
+        let portal = make_null_portal(Type::JSON);
+        assert_eq!(
+            get_json_result(&portal, None).value,
+            ScalarValue::Utf8(None)
+        );
+    }
+
+    // -- UUID --
+    // UUID doesn't have FromSql<String> support in pgwire. Testing it requires
+    // a postgres round-trip, so we skip unit tests for it.
 
     // -- Advanced types (MONEY, INET, MACADDR) --
     // Same as above: pgwire's FromSql<String> doesn't accept MONEY/INET/MACADDR.

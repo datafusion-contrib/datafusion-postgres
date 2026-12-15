@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 #[cfg(not(feature = "datafusion"))]
 use arrow::{datatypes::*, record_batch::RecordBatch};
-#[cfg(feature = "postgis")]
-use arrow_schema::extension::ExtensionType;
+use arrow_schema::extension::{ExtensionType, Json};
 #[cfg(feature = "datafusion")]
 use datafusion::arrow::{datatypes::*, record_batch::RecordBatch};
 
@@ -281,6 +280,7 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         Some(geoarrow_schema::WktType::NAME) => Ok(Type::TEXT),
         #[cfg(feature = "postgis")]
         Some(geoarrow_schema::WkbType::NAME) => Ok(Type::TEXT),
+        Some(Json::NAME) => Ok(Type::JSON),
 
         _ => into_pg_type(arrow_type),
     }
@@ -440,6 +440,15 @@ mod tests {
         // An ordinary Int32 column with no pg.oid_alias metadata is unchanged.
         let field = Arc::new(Field::new("c", DataType::Int32, false));
         assert_eq!(field_into_pg_type(&field).unwrap(), Type::INT4);
+    }
+
+    #[test]
+    fn json_extension_maps_to_json() {
+        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let field =
+                Arc::new(Field::new("", data_type, true).with_extension_type(Json::default()));
+            assert_eq!(field_into_pg_type(&field).unwrap(), Type::JSON);
+        }
     }
 
     #[cfg(feature = "pgvector")]
