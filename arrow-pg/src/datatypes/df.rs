@@ -2,7 +2,7 @@ use std::iter;
 use std::sync::Arc;
 
 use arrow_schema::IntervalUnit;
-use arrow_schema::extension::Json;
+use arrow_schema::extension::{Json, Uuid};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -349,6 +349,37 @@ impl<'a> pgwire::types::FromSqlText<'a> for JsonParam {
         _format_options: &FormatOptions,
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         Ok(JsonParam(std::str::from_utf8(input)?.to_owned()))
+    }
+}
+
+// TODO: remove when https://github.com/sunng87/pgwire/pull/510 is released
+/// A Postgres `uuid` parameter.
+#[derive(Debug)]
+struct UuidParam(uuid::Uuid);
+
+impl<'a> postgres_types::FromSql<'a> for UuidParam {
+    #[inline]
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        uuid::Uuid::from_sql(ty, raw).map(UuidParam)
+    }
+
+    #[inline]
+    fn accepts(ty: &Type) -> bool {
+        <uuid::Uuid as postgres_types::FromSql>::accepts(ty)
+    }
+}
+
+impl<'a> pgwire::types::FromSqlText<'a> for UuidParam {
+    #[inline]
+    fn from_sql_text(
+        _ty: &Type,
+        input: &'a [u8],
+        _format_options: &FormatOptions,
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(UuidParam(uuid::Uuid::try_parse_ascii(input)?))
     }
 }
 
@@ -808,9 +839,23 @@ where
                 deserialized_params.push(scalar_value);
             }
             Type::UUID => {
-                let value = portal.parameter::<String>(i, &pg_type)?;
-                // Store UUID as string for now
-                deserialized_params.push(ScalarValue::Utf8(value));
+                let value = portal
+                    .parameter::<UuidParam>(i, &pg_type)?
+                    .map(|UuidParam(uuid)| uuid);
+                let as_text = || value.map(|uuid| uuid.to_string());
+                deserialized_params.push(match inferenced_type {
+                    Some(DataType::Utf8) => ScalarValue::Utf8(as_text()),
+                    Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(as_text()),
+                    Some(DataType::Utf8View) => ScalarValue::Utf8View(as_text()),
+                    _ => {
+                        *param_metadata = Some(
+                            (&Field::new("", DataType::FixedSizeBinary(16), true)
+                                .with_extension_type(Uuid))
+                                .into(),
+                        );
+                        ScalarValue::FixedSizeBinary(16, value.map(|uuid| uuid.into_bytes().into()))
+                    }
+                });
             }
             Type::JSON | Type::JSONB => {
                 let value = portal.parameter::<JsonParam>(i, &pg_type)?;
@@ -1204,7 +1249,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType, Field};
-    use arrow_schema::extension::Json;
+    use arrow_schema::extension::{ExtensionType, Json, Uuid};
     use bytes::{Bytes, BytesMut};
     use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone};
     use datafusion::{
@@ -1803,9 +1848,9 @@ mod tests {
         );
     }
 
-    // -- JSON --
+    // -- Extension types (JSON, UUID) --
 
-    fn get_json_result(
+    fn get_extension_result<E: ExtensionType>(
         portal: &Portal<&'static str>,
         inferred: Option<&DataType>,
     ) -> ScalarAndMetadata {
@@ -1818,7 +1863,7 @@ mod tests {
             param.value.data_type(),
             true,
         ));
-        assert!(field.try_extension_type::<Json>().is_ok());
+        assert!(field.try_extension_type::<E>().is_ok());
         param
     }
 
@@ -1830,7 +1875,7 @@ mod tests {
             Type::JSON,
         );
         assert_eq!(
-            get_json_result(&portal, None).value,
+            get_extension_result::<Json>(&portal, None).value,
             ScalarValue::Utf8(Some(r#"{"a":1}"#.to_string()))
         );
     }
@@ -1843,7 +1888,7 @@ mod tests {
             Type::JSONB,
         );
         assert_eq!(
-            get_json_result(&portal, Some(&DataType::LargeUtf8)).value,
+            get_extension_result::<Json>(&portal, Some(&DataType::LargeUtf8)).value,
             ScalarValue::LargeUtf8(Some("[1, 2]".to_string()))
         );
     }
@@ -1866,7 +1911,7 @@ mod tests {
             Type::JSONB,
         );
         assert_eq!(
-            get_json_result(&portal, Some(&DataType::Utf8View)).value,
+            get_extension_result::<Json>(&portal, Some(&DataType::Utf8View)).value,
             ScalarValue::Utf8View(Some("null".to_string()))
         );
     }
@@ -1875,17 +1920,40 @@ mod tests {
     fn test_json_null() {
         let portal = make_null_portal(Type::JSON);
         assert_eq!(
-            get_json_result(&portal, None).value,
+            get_extension_result::<Json>(&portal, None).value,
             ScalarValue::Utf8(None)
         );
     }
 
     // -- UUID --
-    // UUID doesn't have FromSql<String> support in pgwire. Testing it requires
-    // a postgres round-trip, so we skip unit tests for it.
+
+    const UUID: uuid::Uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+
+    #[test]
+    fn test_uuid_binary() {
+        let portal = make_portal(&UUID, Type::UUID);
+        assert_eq!(
+            get_extension_result::<Uuid>(&portal, None).value,
+            ScalarValue::FixedSizeBinary(16, Some(UUID.as_bytes().to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_uuid_text_inferred_utf8() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"67E55044-10B1-426F-9247-BB680E5FE0C8")),
+            FORMAT_CODE_TEXT,
+            Type::UUID,
+        );
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Utf8)),
+            ScalarValue::Utf8(Some(UUID.to_string()))
+        );
+    }
 
     // -- Advanced types (MONEY, INET, MACADDR) --
-    // Same as above: pgwire's FromSql<String> doesn't accept MONEY/INET/MACADDR.
+    // pgwire's FromSql<String> doesn't accept MONEY/INET/MACADDR. Testing them
+    // requires a postgres round-trip, so we skip unit tests for these.
 
     // -- Null parameters --
 

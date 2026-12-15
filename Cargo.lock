@@ -589,6 +589,7 @@ dependencies = [
  "postgres-types",
  "rust_decimal",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -4405,6 +4406,7 @@ dependencies = [
  "postgres-protocol",
  "serde_core",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

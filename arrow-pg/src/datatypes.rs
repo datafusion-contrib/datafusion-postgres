@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 #[cfg(not(feature = "datafusion"))]
 use arrow::{datatypes::*, record_batch::RecordBatch};
-use arrow_schema::extension::{ExtensionType, Json};
+use arrow_schema::extension::{ExtensionType, Json, Uuid};
 #[cfg(feature = "datafusion")]
 use datafusion::arrow::{datatypes::*, record_batch::RecordBatch};
 
@@ -281,6 +281,7 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         #[cfg(feature = "postgis")]
         Some(geoarrow_schema::WkbType::NAME) => Ok(Type::TEXT),
         Some(Json::NAME) => Ok(Type::JSON),
+        Some(Uuid::NAME) => Ok(Type::UUID),
 
         _ => into_pg_type(arrow_type),
     }
@@ -449,6 +450,13 @@ mod tests {
                 Arc::new(Field::new("", data_type, true).with_extension_type(Json::default()));
             assert_eq!(field_into_pg_type(&field).unwrap(), Type::JSON);
         }
+    }
+
+    #[test]
+    fn uuid_extension_maps_to_uuid() {
+        let field =
+            Arc::new(Field::new("", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid));
+        assert_eq!(field_into_pg_type(&field).unwrap(), Type::UUID);
     }
 
     #[cfg(feature = "pgvector")]

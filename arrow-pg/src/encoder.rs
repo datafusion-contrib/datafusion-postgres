@@ -1,7 +1,6 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-#[cfg(feature = "pgvector")]
 use bytes::BytesMut;
 
 #[cfg(not(feature = "datafusion"))]
@@ -11,6 +10,7 @@ use chrono::{NaiveDate, NaiveDateTime};
 #[cfg(feature = "datafusion")]
 use datafusion::arrow::{array::*, datatypes::*};
 use pg_interval::Interval as PgInterval;
+use pgwire::api::Type;
 use pgwire::api::results::{CopyEncoder, DataRowEncoder, FieldFormat, FieldInfo};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::CopyData;
@@ -153,6 +153,15 @@ fn get_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
     })
 }
 
+fn get_fixed_size_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
+    (!arr.is_null(idx)).then(|| {
+        arr.as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap()
+            .value(idx)
+    })
+}
+
 fn get_large_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
     (!arr.is_null(idx)).then(|| {
         arr.as_any()
@@ -208,6 +217,40 @@ fn encode_pg_char<T: Encoder>(
         encoder.encode_field(&Some(byte), pg_field)
     } else {
         encoder.encode_field(&Some(text.to_string()), pg_field)
+    }
+}
+
+// TODO: remove when https://github.com/sunng87/pgwire/pull/510 is released
+/// A Postgres `uuid` value: its 16 bytes in binary format, and its hyphenated
+/// hexadecimal form in text format.
+#[derive(Debug)]
+struct PgUuid(uuid::Uuid);
+
+impl ToSql for PgUuid {
+    #[inline]
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<postgres_types::IsNull, ToSqlError> {
+        self.0.to_sql(ty, out)
+    }
+
+    #[inline]
+    fn accepts(ty: &Type) -> bool {
+        <uuid::Uuid as ToSql>::accepts(ty)
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
+impl ToSqlText for PgUuid {
+    #[inline]
+    fn to_sql_text(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+        _format_options: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, ToSqlError> {
+        use std::fmt::Write as _;
+        write!(out, "{}", self.0)?;
+        Ok(postgres_types::IsNull::No)
     }
 }
 
@@ -522,6 +565,17 @@ pub fn encode_value<T: Encoder>(
         DataType::LargeBinary => {
             encoder.encode_field(&get_large_binary_value(arr, idx), pg_field)?
         }
+        DataType::FixedSizeBinary(_) if *pg_field.datatype() == Type::UUID => {
+            let value = get_fixed_size_binary_value(arr, idx)
+                .map(uuid::Uuid::from_slice)
+                .transpose()
+                .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                .map(PgUuid);
+            encoder.encode_field(&value, pg_field)?
+        }
+        DataType::FixedSizeBinary(_) => {
+            encoder.encode_field(&get_fixed_size_binary_value(arr, idx), pg_field)?
+        }
         DataType::Date32 => encoder.encode_field(&get_date32_value(arr, idx), pg_field)?,
         DataType::Date64 => encoder.encode_field(&get_date64_value(arr, idx), pg_field)?,
         DataType::Time32(unit) => match unit {
@@ -765,6 +819,28 @@ mod tests {
     use postgres_types::Type;
 
     use super::*;
+
+    #[test]
+    fn encodes_fixed_size_binary() {
+        let uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+        let arr: Arc<dyn Array> =
+            Arc::new(FixedSizeBinaryArray::try_from_iter([uuid.as_bytes()].into_iter()).unwrap());
+        let arrow_field = Field::new("x", DataType::FixedSizeBinary(16), true);
+        let encode = |pg_type, format| {
+            let pg_field = FieldInfo::new("x".to_string(), None, None, pg_type, format);
+            let mut encoder = DataRowEncoder::new(Arc::new(vec![pg_field.clone()]));
+            encode_value(&mut encoder, &arr, 0, &arrow_field, &pg_field).unwrap();
+            // Skips the 4-byte length prefix of the single encoded column.
+            encoder.take_row().data[4..].to_vec()
+        };
+
+        assert_eq!(encode(Type::BYTEA, FieldFormat::Binary), uuid.as_bytes());
+        assert_eq!(encode(Type::UUID, FieldFormat::Binary), uuid.as_bytes());
+        assert_eq!(
+            encode(Type::UUID, FieldFormat::Text),
+            uuid.to_string().as_bytes()
+        );
+    }
 
     #[test]
     fn encodes_dictionary_array() {
