@@ -35,7 +35,7 @@ jobs:
     # `full` is a superset of the default `math` feature, so this pass
     # covers the base code plus every pg-functions category.
     - name: Lint
-      run: cargo clippy --features datafusion-pg-functions/full -- -D warnings
+      run: cargo clippy --all-targets --features datafusion-pg-functions/full -- -D warnings
 
   # Advisory: lints the optional postgis feature as well. Allowed to fail
   # so a lagging geodatafusion release does not block anything.
@@ -52,7 +52,7 @@ jobs:
         override: true
     - uses: Swatinem/rust-cache@v2
     - name: Lint
-      run: cargo clippy --all-features -- -D warnings
+      run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
     name: Test

@@ -1435,19 +1435,19 @@ mod tests {
 
     #[test]
     fn test_float4_direct() {
-        let portal = make_portal(&3.14f32, Type::FLOAT4);
+        let portal = make_portal(&2.5f32, Type::FLOAT4);
         assert_eq!(
             get_result(&portal, None),
-            ScalarValue::Float32(Some(3.14f32))
+            ScalarValue::Float32(Some(2.5f32))
         );
     }
 
     #[test]
     fn test_float4_coerce_to_float64() {
-        let portal = make_portal(&3.14f32, Type::FLOAT4);
+        let portal = make_portal(&2.5f32, Type::FLOAT4);
         assert_eq!(
             get_result(&portal, Some(&DataType::Float64)),
-            ScalarValue::Float64(Some(3.14f32 as f64))
+            ScalarValue::Float64(Some(2.5f32 as f64))
         );
     }
 
@@ -1464,16 +1464,16 @@ mod tests {
 
     #[test]
     fn test_float8_direct() {
-        let portal = make_portal(&3.14f64, Type::FLOAT8);
-        assert_eq!(get_result(&portal, None), ScalarValue::Float64(Some(3.14)));
+        let portal = make_portal(&2.5f64, Type::FLOAT8);
+        assert_eq!(get_result(&portal, None), ScalarValue::Float64(Some(2.5)));
     }
 
     #[test]
     fn test_float8_coerce_to_float32() {
-        let portal = make_portal(&3.14f64, Type::FLOAT8);
+        let portal = make_portal(&2.5f64, Type::FLOAT8);
         assert_eq!(
             get_result(&portal, Some(&DataType::Float32)),
-            ScalarValue::Float32(Some(3.14f64 as f32))
+            ScalarValue::Float32(Some(2.5f64 as f32))
         );
     }
 
@@ -1488,7 +1488,7 @@ mod tests {
 
     #[test]
     fn test_float8_coerce_fractional_to_int_error() {
-        let portal = make_portal(&3.14f64, Type::FLOAT8);
+        let portal = make_portal(&2.5f64, Type::FLOAT8);
         assert!(deserialize_parameters(&portal, &[Some(&DataType::Int64)]).is_err());
     }
 
@@ -1529,10 +1529,10 @@ mod tests {
 
     #[test]
     fn test_numeric_coerce_to_float64() {
-        let portal = make_portal(&Decimal::new(314, 2), Type::NUMERIC);
+        let portal = make_portal(&Decimal::new(25, 1), Type::NUMERIC);
         assert_eq!(
             get_result(&portal, Some(&DataType::Float64)),
-            ScalarValue::Float64(Some(3.14))
+            ScalarValue::Float64(Some(2.5))
         );
     }
 

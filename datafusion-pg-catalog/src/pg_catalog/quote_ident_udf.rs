@@ -355,19 +355,19 @@ mod tests {
     #[test]
     fn test_quote_ident() {
         // Test the helper functions directly
-        assert_eq!(needs_quoting("simple"), false);
-        assert_eq!(needs_quoting("_underscore"), false);
-        assert_eq!(needs_quoting("with space"), true);
-        assert_eq!(needs_quoting("123start"), true);
-        assert_eq!(needs_quoting("with-dash"), true);
-        assert_eq!(needs_quoting("select"), true);
-        assert_eq!(needs_quoting("SELECT"), true);
-        assert_eq!(needs_quoting(""), true);
+        assert!(!needs_quoting("simple"));
+        assert!(!needs_quoting("_underscore"));
+        assert!(needs_quoting("with space"));
+        assert!(needs_quoting("123start"));
+        assert!(needs_quoting("with-dash"));
+        assert!(needs_quoting("select"));
+        assert!(needs_quoting("SELECT"));
+        assert!(needs_quoting(""));
 
         // Test reserved word detection
-        assert_eq!(is_reserved_word("select"), true);
-        assert_eq!(is_reserved_word("SELECT"), true);
-        assert_eq!(is_reserved_word("not_reserved"), false);
+        assert!(is_reserved_word("select"));
+        assert!(is_reserved_word("SELECT"));
+        assert!(!is_reserved_word("not_reserved"));
     }
 
     #[test]
