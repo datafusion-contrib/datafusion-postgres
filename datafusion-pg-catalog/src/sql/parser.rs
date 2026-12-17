@@ -679,7 +679,7 @@ mod tests {
             .maybe_replace_tokens(sql)
             .expect("failed to parse sql");
         // Should have the beginning replaced with 'SELECT' and the rest preserved
-        assert!(tokens.len() > 0);
+        assert!(!tokens.is_empty());
 
         let expected_sql = r#"SELECT
         CASE WHEN

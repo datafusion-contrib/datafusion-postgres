@@ -120,17 +120,6 @@ impl ClientPortalStore for MockClient {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_mock_client_captures_messages() {
-        let client = MockClient::new();
-        assert!(client.sent_messages().is_empty());
-    }
-}
-
 impl Sink<PgWireBackendMessage> for MockClient {
     type Error = std::io::Error;
 
@@ -161,5 +150,16 @@ impl Sink<PgWireBackendMessage> for MockClient {
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
         std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mock_client_captures_messages() {
+        let client = MockClient::new();
+        assert!(client.sent_messages().is_empty());
     }
 }

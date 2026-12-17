@@ -645,7 +645,7 @@ mod tests {
 
         for (query, expected_response_col) in tests {
             let statement = Parser::new(&PostgreSqlDialect {})
-                .try_with_sql(&query)
+                .try_with_sql(query)
                 .unwrap()
                 .parse_statement()
                 .unwrap();
