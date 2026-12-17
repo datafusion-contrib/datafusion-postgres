@@ -34,7 +34,7 @@ use rust_decimal::prelude::ToPrimitive;
 #[cfg(feature = "pgvector")]
 use super::PgVectorKind;
 
-use super::{arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type};
+use super::{arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type, list_element_field};
 
 pub async fn encode_dataframe(
     df: DataFrame,
@@ -376,14 +376,7 @@ fn coerce_text_value(value: Option<String>, target: &DataType) -> ScalarValue {
 /// The element type of the list type DataFusion inferred for an array
 /// parameter, used as the coercion target of each element.
 fn inferred_element_type(inferred: Option<&DataType>) -> Option<&DataType> {
-    match inferred? {
-        DataType::List(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::LargeList(field)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field) => Some(field.data_type()),
-        _ => None,
-    }
+    list_element_field(inferred?).map(|field| field.data_type())
 }
 
 /// Tags `field` with an Arrow extension type if its data type is one of the

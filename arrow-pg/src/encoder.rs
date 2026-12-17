@@ -228,7 +228,15 @@ fn encode_pg_char<T: Encoder>(
 /// A Postgres `uuid` value: its 16 bytes in binary format, and its hyphenated
 /// hexadecimal form in text format.
 #[derive(Debug)]
-struct PgUuid(uuid::Uuid);
+pub(crate) struct PgUuid(uuid::Uuid);
+
+impl PgUuid {
+    pub(crate) fn from_slice(bytes: &[u8]) -> PgWireResult<Self> {
+        uuid::Uuid::from_slice(bytes)
+            .map(Self)
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))
+    }
+}
 
 impl ToSql for PgUuid {
     #[inline]
@@ -486,39 +494,54 @@ fn get_time64_nanosecond_value(arr: &Arc<dyn Array>, idx: usize) -> Option<Naive
 fn get_numeric_128_value(
     arr: &Arc<dyn Array>,
     idx: usize,
-    scale: u32,
+    scale: i8,
 ) -> PgWireResult<Option<Decimal>> {
     if arr.is_null(idx) {
         return Ok(None);
     }
-
     let array = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
-    let value = array.value(idx);
-    Decimal::try_from_i128_with_scale(value, scale)
-        .map_err(|e| {
-            let error_code = match e {
-                rust_decimal::Error::ExceedsMaximumPossibleValue => {
-                    "22003" // numeric_value_out_of_range
-                }
-                rust_decimal::Error::LessThanMinimumPossibleValue => {
-                    "22003" // numeric_value_out_of_range
-                }
-                rust_decimal::Error::ScaleExceedsMaximumPrecision(scale) => {
-                    return PgWireError::UserError(Box::new(ErrorInfo::new(
-                        "ERROR".to_string(),
-                        "22003".to_string(),
-                        format!("Scale {scale} exceeds maximum precision for numeric type"),
-                    )));
-                }
-                _ => "22003", // generic numeric_value_out_of_range
-            };
-            PgWireError::UserError(Box::new(ErrorInfo::new(
-                "ERROR".to_string(),
-                error_code.to_string(),
-                format!("Numeric value conversion failed: {e}"),
-            )))
-        })
-        .map(Some)
+    decimal_from_i128(array.value(idx), scale).map(Some)
+}
+
+fn numeric_out_of_range(message: String) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_string(),
+        "22003".to_string(), // numeric_value_out_of_range
+        message,
+    )))
+}
+
+/// Converts an Arrow decimal mantissa and scale to a `Decimal`.
+pub(crate) fn decimal_from_i128(value: i128, scale: i8) -> PgWireResult<Decimal> {
+    // A negative scale multiplies the mantissa by a power of ten.
+    let (value, scale) = if scale < 0 {
+        let value = 10i128
+            .checked_pow(scale.unsigned_abs().into())
+            .and_then(|factor| value.checked_mul(factor))
+            .ok_or_else(|| {
+                numeric_out_of_range(format!(
+                    "Numeric value {value}e{} is out of range",
+                    scale.unsigned_abs()
+                ))
+            })?;
+        (value, 0)
+    } else {
+        (value, scale as u32)
+    };
+    Decimal::try_from_i128_with_scale(value, scale).map_err(|e| match e {
+        rust_decimal::Error::ScaleExceedsMaximumPrecision(scale) => numeric_out_of_range(format!(
+            "Scale {scale} exceeds maximum precision for numeric type"
+        )),
+        e => numeric_out_of_range(format!("Numeric value conversion failed: {e}")),
+    })
+}
+
+/// Converts an Arrow 256-bit decimal mantissa and scale to a `Decimal`.
+pub(crate) fn decimal_from_i256(value: i256, scale: i8) -> PgWireResult<Decimal> {
+    let mantissa = value
+        .to_i128()
+        .ok_or_else(|| numeric_out_of_range(format!("Numeric value {value} is out of range")))?;
+    decimal_from_i128(mantissa, scale)
 }
 
 pub fn encode_value<T: Encoder>(
@@ -597,10 +620,23 @@ pub fn encode_value<T: Encoder>(
             encoder.encode_field(&get_u32_value(arr, idx).map(|x| x as i64), pg_field)?
         }
         DataType::UInt64 => encoder.encode_field(&get_u64_as_decimal_value(arr, idx), pg_field)?,
+        DataType::Float16 => {
+            let array = arr.as_primitive::<Float16Type>();
+            let value = array.is_valid(idx).then(|| array.value(idx).to_f32());
+            encoder.encode_field(&value, pg_field)?
+        }
         DataType::Float32 => encoder.encode_field(&get_f32_value(arr, idx), pg_field)?,
         DataType::Float64 => encoder.encode_field(&get_f64_value(arr, idx), pg_field)?,
         DataType::Decimal128(_, s) => {
-            encoder.encode_field(&get_numeric_128_value(arr, idx, *s as u32)?, pg_field)?
+            encoder.encode_field(&get_numeric_128_value(arr, idx, *s)?, pg_field)?
+        }
+        DataType::Decimal256(_, s) => {
+            let array = arr.as_primitive::<Decimal256Type>();
+            let value = array
+                .is_valid(idx)
+                .then(|| decimal_from_i256(array.value(idx), *s))
+                .transpose()?;
+            encoder.encode_field(&value, pg_field)?
         }
         DataType::Utf8 => encoder.encode_field(&get_utf8_value(arr, idx), pg_field)?,
         DataType::Utf8View => encoder.encode_field(&get_utf8_view_value(arr, idx), pg_field)?,
@@ -612,10 +648,8 @@ pub fn encode_value<T: Encoder>(
         }
         DataType::FixedSizeBinary(_) if *pg_field.datatype() == Type::UUID => {
             let value = get_fixed_size_binary_value(arr, idx)
-                .map(uuid::Uuid::from_slice)
-                .transpose()
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?
-                .map(PgUuid);
+                .map(PgUuid::from_slice)
+                .transpose()?;
             encoder.encode_field(&value, pg_field)?
         }
         DataType::FixedSizeBinary(_) => {
@@ -789,27 +823,22 @@ pub fn encode_value<T: Encoder>(
                 encoder.encode_field(&PgInterval::new(0, 0, microseconds), pg_field)?;
             }
         },
-        DataType::List(_) | DataType::FixedSizeList(_, _) | DataType::LargeList(_) => {
+        DataType::List(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => {
             if arr.is_null(idx) {
                 return encoder.encode_field(&None::<&[i8]>, pg_field);
             }
-            // Extract this row's element slice from the actual list flavour.
-            // (FixedSizeList / LargeList were previously downcast to ListArray,
-            // which panics -- these are not ListArrays.)
-            let array = match arrow_type {
-                DataType::FixedSizeList(_, _) => arr
-                    .as_any()
-                    .downcast_ref::<FixedSizeListArray>()
-                    .unwrap()
-                    .value(idx),
-                DataType::LargeList(_) => arr
-                    .as_any()
-                    .downcast_ref::<LargeListArray>()
-                    .unwrap()
-                    .value(idx),
-                _ => arr.as_any().downcast_ref::<ListArray>().unwrap().value(idx),
+            let values = match arrow_type {
+                DataType::FixedSizeList(_, _) => arr.as_fixed_size_list().value(idx),
+                DataType::LargeList(_) => arr.as_list::<i64>().value(idx),
+                DataType::ListView(_) => arr.as_list_view::<i32>().value(idx),
+                DataType::LargeListView(_) => arr.as_list_view::<i64>().value(idx),
+                _ => arr.as_list::<i32>().value(idx),
             };
-            encode_list(encoder, array, pg_field)?
+            encode_list(encoder, values, pg_field)?
         }
         DataType::Struct(arrow_fields) => encode_struct(encoder, arr, idx, arrow_fields, pg_field)?,
         DataType::Dictionary(_, value_type) => {
