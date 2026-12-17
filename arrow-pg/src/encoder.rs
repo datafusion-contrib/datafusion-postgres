@@ -6,19 +6,17 @@ use bytes::BytesMut;
 use half::f16;
 
 #[cfg(not(feature = "datafusion"))]
-use arrow::{array::*, datatypes::*};
-use chrono::NaiveTime;
-use chrono::{NaiveDate, NaiveDateTime};
+use arrow::{array::*, compute::cast, datatypes::*, temporal_conversions::*};
 #[cfg(feature = "datafusion")]
-use datafusion::arrow::{array::*, datatypes::*};
+use datafusion::arrow::{array::*, compute::cast, datatypes::*, temporal_conversions::*};
 use pg_interval::Interval as PgInterval;
 use pgwire::api::Type;
-use pgwire::api::results::{CopyEncoder, DataRowEncoder, FieldFormat, FieldInfo};
+use pgwire::api::results::{CopyEncoder, DataRowEncoder, FieldInfo};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::CopyData;
 use pgwire::messages::data::DataRow;
 use pgwire::types::ToSqlText;
-use postgres_types::ToSql;
+use postgres_types::{Kind, ToSql};
 use rust_decimal::Decimal;
 use timezone::Tz;
 
@@ -27,8 +25,7 @@ use crate::datatypes::PgVectorKind;
 use crate::error::ToSqlError;
 #[cfg(feature = "postgis")]
 use crate::geo_encoder::encode_geo;
-use crate::list_encoder::encode_list;
-use crate::struct_encoder::encode_struct;
+use crate::struct_encoder::{encode_struct, encode_structs};
 
 pub trait Encoder {
     type Item;
@@ -75,152 +72,33 @@ impl Encoder for CopyEncoder {
     }
 }
 
-fn get_bool_value(arr: &Arc<dyn Array>, idx: usize) -> Option<bool> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
+/// A Postgres internal `"char"` value, stored as a single-character string:
+/// the raw byte of the character in binary format (decoded by clients as an
+/// `i8`), and the character itself in text format.
+#[derive(Debug)]
+struct PgChar<'a>(&'a str);
 
-macro_rules! get_primitive_value {
-    ($name:ident, $t:ty, $pt:ty) => {
-        fn $name(arr: &Arc<dyn Array>, idx: usize) -> Option<$pt> {
-            (!arr.is_null(idx)).then(|| {
-                arr.as_any()
-                    .downcast_ref::<PrimitiveArray<$t>>()
-                    .unwrap()
-                    .value(idx)
-            })
-        }
-    };
-}
-
-get_primitive_value!(get_i8_value, Int8Type, i8);
-get_primitive_value!(get_i16_value, Int16Type, i16);
-get_primitive_value!(get_i32_value, Int32Type, i32);
-get_primitive_value!(get_i64_value, Int64Type, i64);
-get_primitive_value!(get_u8_value, UInt8Type, u8);
-get_primitive_value!(get_u16_value, UInt16Type, u16);
-get_primitive_value!(get_u32_value, UInt32Type, u32);
-get_primitive_value!(get_u64_value, UInt64Type, u64);
-
-fn get_u64_as_decimal_value(arr: &Arc<dyn Array>, idx: usize) -> Option<Decimal> {
-    get_u64_value(arr, idx).map(Decimal::from)
-}
-get_primitive_value!(get_f32_value, Float32Type, f32);
-get_primitive_value!(get_f64_value, Float64Type, f64);
-
-fn get_utf8_view_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&str> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<StringViewArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
-
-fn get_binary_view_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<BinaryViewArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
-
-fn get_utf8_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&str> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
-
-fn get_large_utf8_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&str> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<LargeStringArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
-
-fn get_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
-
-fn get_fixed_size_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<FixedSizeBinaryArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
-
-fn get_large_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
-    (!arr.is_null(idx)).then(|| {
-        arr.as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .unwrap()
-            .value(idx)
-    })
-}
-
-/// Encode a Postgres `oid` column (stored as Arrow `Int32` with `pg.oid_alias
-/// = "oid"` metadata) whose result format is binary.
-///
-/// PostgreSQL's `oid` is unsigned 32-bit, and drivers (tokio-postgres, ...)
-/// encode/decode it with `u32`. Arrow stores our catalog oids as `Int32`, so
-/// for the binary protocol the value must be re-encoded as `u32`, otherwise the
-/// `i32` ToSql impl rejects the OID type.
-fn encode_pg_oid_binary<T: Encoder>(
-    encoder: &mut T,
-    arr: &Arc<dyn Array>,
-    idx: usize,
-    pg_field: &FieldInfo,
-) -> PgWireResult<()> {
-    if arr.is_null(idx) {
-        return encoder.encode_field(&None::<u32>, pg_field);
+impl ToSql for PgChar<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<postgres_types::IsNull, ToSqlError> {
+        let byte = *self.0.as_bytes().first().ok_or("pg.char value is empty")?;
+        (byte as i8).to_sql(ty, out)
     }
-    let value = get_i32_value(arr, idx).unwrap_or(0) as u32;
-    encoder.encode_field(&Some(value), pg_field)
+
+    fn accepts(ty: &Type) -> bool {
+        <i8 as ToSql>::accepts(ty)
+    }
+
+    postgres_types::to_sql_checked!();
 }
 
-/// Encode a Postgres internal `"char"` column (stored as a single-character
-/// UTF-8 string tagged with the `pg.char` metadata).
-///
-/// Binary format is the raw byte of the character (decoded by clients as an
-/// `i8`/`char`); text format is the character itself.
-fn encode_pg_char<T: Encoder>(
-    encoder: &mut T,
-    arr: &Arc<dyn Array>,
-    idx: usize,
-    pg_field: &FieldInfo,
-) -> PgWireResult<()> {
-    if arr.is_null(idx) {
-        return encoder.encode_field(&None::<String>, pg_field);
-    }
-    let text = get_utf8_value(arr, idx)
-        .ok_or_else(|| PgWireError::ApiError(ToSqlError::from("pg.char column must be UTF-8")))?;
-    if pg_field.format() == FieldFormat::Binary {
-        let byte = text
-            .as_bytes()
-            .first()
-            .copied()
-            .ok_or_else(|| PgWireError::ApiError(ToSqlError::from("pg.char value is empty")))?
-            as i8;
-        encoder.encode_field(&Some(byte), pg_field)
-    } else {
-        encoder.encode_field(&Some(text.to_string()), pg_field)
+impl ToSqlText for PgChar<'_> {
+    fn to_sql_text(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+        format_options: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, ToSqlError> {
+        self.0.to_sql_text(ty, out, format_options)
     }
 }
 
@@ -228,10 +106,10 @@ fn encode_pg_char<T: Encoder>(
 /// A Postgres `uuid` value: its 16 bytes in binary format, and its hyphenated
 /// hexadecimal form in text format.
 #[derive(Debug)]
-pub(crate) struct PgUuid(uuid::Uuid);
+struct PgUuid(uuid::Uuid);
 
 impl PgUuid {
-    pub(crate) fn from_slice(bytes: &[u8]) -> PgWireResult<Self> {
+    fn from_slice(bytes: &[u8]) -> PgWireResult<Self> {
         uuid::Uuid::from_slice(bytes)
             .map(Self)
             .map_err(|e| PgWireError::ApiError(Box::new(e)))
@@ -432,77 +310,6 @@ fn encode_pg_vector<T: Encoder>(
     encoder.encode_field(&Some(PgVectorValue { kind, elements }), pg_field)
 }
 
-fn get_date32_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NaiveDate> {
-    if arr.is_null(idx) {
-        return None;
-    }
-    arr.as_any()
-        .downcast_ref::<Date32Array>()
-        .unwrap()
-        .value_as_date(idx)
-}
-
-fn get_date64_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NaiveDate> {
-    if arr.is_null(idx) {
-        return None;
-    }
-    arr.as_any()
-        .downcast_ref::<Date64Array>()
-        .unwrap()
-        .value_as_date(idx)
-}
-
-fn get_time32_second_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NaiveTime> {
-    if arr.is_null(idx) {
-        return None;
-    }
-    arr.as_any()
-        .downcast_ref::<Time32SecondArray>()
-        .unwrap()
-        .value_as_time(idx)
-}
-
-fn get_time32_millisecond_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NaiveTime> {
-    if arr.is_null(idx) {
-        return None;
-    }
-    arr.as_any()
-        .downcast_ref::<Time32MillisecondArray>()
-        .unwrap()
-        .value_as_time(idx)
-}
-
-fn get_time64_microsecond_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NaiveTime> {
-    if arr.is_null(idx) {
-        return None;
-    }
-    arr.as_any()
-        .downcast_ref::<Time64MicrosecondArray>()
-        .unwrap()
-        .value_as_time(idx)
-}
-fn get_time64_nanosecond_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NaiveTime> {
-    if arr.is_null(idx) {
-        return None;
-    }
-    arr.as_any()
-        .downcast_ref::<Time64NanosecondArray>()
-        .unwrap()
-        .value_as_time(idx)
-}
-
-fn get_numeric_128_value(
-    arr: &Arc<dyn Array>,
-    idx: usize,
-    scale: i8,
-) -> PgWireResult<Option<Decimal>> {
-    if arr.is_null(idx) {
-        return Ok(None);
-    }
-    let array = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
-    decimal_from_i128(array.value(idx), scale).map(Some)
-}
-
 fn numeric_out_of_range(message: String) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_string(),
@@ -512,7 +319,7 @@ fn numeric_out_of_range(message: String) -> PgWireError {
 }
 
 /// Converts an Arrow decimal mantissa and scale to a `Decimal`.
-pub(crate) fn decimal_from_i128(value: i128, scale: i8) -> PgWireResult<Decimal> {
+fn decimal_from_i128(value: i128, scale: i8) -> PgWireResult<Decimal> {
     // A negative scale multiplies the mantissa by a power of ten.
     let (value, scale) = if scale < 0 {
         let value = 10i128
@@ -537,11 +344,248 @@ pub(crate) fn decimal_from_i128(value: i128, scale: i8) -> PgWireResult<Decimal>
 }
 
 /// Converts an Arrow 256-bit decimal mantissa and scale to a `Decimal`.
-pub(crate) fn decimal_from_i256(value: i256, scale: i8) -> PgWireResult<Decimal> {
+fn decimal_from_i256(value: i256, scale: i8) -> PgWireResult<Decimal> {
     let mantissa = value
         .to_i128()
         .ok_or_else(|| numeric_out_of_range(format!("Numeric value {value} is out of range")))?;
     decimal_from_i128(mantissa, scale)
+}
+
+/// Where [`encode_values`] writes the converted values of an array: one row
+/// as a single value, or all the rows as the elements of a Postgres array.
+trait ValueSink {
+    /// The Postgres type of the values.
+    fn value_type(&self) -> &Type;
+
+    /// Encodes the values of `array`, with `convert` converting each non-null
+    /// one.
+    fn encode<A: ArrayAccessor, V: ToSql + ToSqlText>(
+        self,
+        array: A,
+        convert: impl Fn(A::Item) -> PgWireResult<Option<V>>,
+    ) -> PgWireResult<()>;
+}
+
+/// Encodes the row `idx` of an array as a single value.
+struct SingleValue<'a, E> {
+    encoder: &'a mut E,
+    idx: usize,
+    pg_field: &'a FieldInfo,
+}
+
+impl<E: Encoder> ValueSink for SingleValue<'_, E> {
+    fn value_type(&self) -> &Type {
+        self.pg_field.datatype()
+    }
+
+    fn encode<A: ArrayAccessor, V: ToSql + ToSqlText>(
+        self,
+        array: A,
+        convert: impl Fn(A::Item) -> PgWireResult<Option<V>>,
+    ) -> PgWireResult<()> {
+        let value = if array.is_null(self.idx) {
+            None
+        } else {
+            convert(array.value(self.idx))?
+        };
+        self.encoder.encode_field(&value, self.pg_field)
+    }
+}
+
+/// Encodes all the rows of an array as the elements of a Postgres array.
+struct ArrayElements<'a, E> {
+    encoder: &'a mut E,
+    pg_field: &'a FieldInfo,
+}
+
+impl<E: Encoder> ValueSink for ArrayElements<'_, E> {
+    fn value_type(&self) -> &Type {
+        if let Kind::Array(element_type) = self.pg_field.datatype().kind() {
+            element_type
+        } else {
+            self.pg_field.datatype()
+        }
+    }
+
+    fn encode<A: ArrayAccessor, V: ToSql + ToSqlText>(
+        self,
+        array: A,
+        convert: impl Fn(A::Item) -> PgWireResult<Option<V>>,
+    ) -> PgWireResult<()> {
+        let values = ArrayIter::new(array)
+            .map(|value| Ok(value.map(&convert).transpose()?.flatten()))
+            .collect::<PgWireResult<Vec<_>>>()?;
+        self.encoder.encode_field(&values, self.pg_field)
+    }
+}
+
+/// Wraps an infallible conversion result for [`ValueSink::encode`].
+fn ok<V>(value: V) -> PgWireResult<Option<V>> {
+    Ok(Some(value))
+}
+
+/// Converts the values of `arr`, which must not be a nested type (list,
+/// struct or dictionary), to Postgres values and encodes them into `sink`.
+fn encode_values(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()> {
+    match arr.data_type() {
+        // An unknown element type (e.g. `ARRAY[NULL]`) is encoded as `text`,
+        // aligning with PostgreSQL, so that `ARRAY[NULL]` yields `{NULL}`
+        // rather than a SQL NULL.
+        DataType::Null => sink.encode(
+            new_null_array(&DataType::Utf8, arr.len()).as_string::<i32>(),
+            ok,
+        ),
+        DataType::Boolean => sink.encode(arr.as_boolean(), ok),
+        DataType::Int8 => sink.encode(arr.as_primitive::<Int8Type>(), ok),
+        DataType::Int16 => sink.encode(arr.as_primitive::<Int16Type>(), ok),
+        // Postgres `oid` is unsigned 32-bit, but is stored as Arrow Int32.
+        DataType::Int32 if *sink.value_type() == Type::OID => {
+            sink.encode(arr.as_primitive::<Int32Type>(), |v| ok(v as u32))
+        }
+        DataType::Int32 => sink.encode(arr.as_primitive::<Int32Type>(), ok),
+        DataType::Int64 => sink.encode(arr.as_primitive::<Int64Type>(), ok),
+        // Unsigned integers are widened to the next signed Postgres type.
+        DataType::UInt8 => sink.encode(arr.as_primitive::<UInt8Type>(), |v| ok(i16::from(v))),
+        DataType::UInt16 => sink.encode(arr.as_primitive::<UInt16Type>(), |v| ok(i32::from(v))),
+        DataType::UInt32 => sink.encode(arr.as_primitive::<UInt32Type>(), |v| ok(i64::from(v))),
+        DataType::UInt64 => sink.encode(arr.as_primitive::<UInt64Type>(), |v| ok(Decimal::from(v))),
+        DataType::Float16 => sink.encode(arr.as_primitive::<Float16Type>(), |v| ok(v.to_f32())),
+        DataType::Float32 => sink.encode(arr.as_primitive::<Float32Type>(), ok),
+        DataType::Float64 => sink.encode(arr.as_primitive::<Float64Type>(), ok),
+        DataType::Decimal128(_, s) => sink.encode(arr.as_primitive::<Decimal128Type>(), |v| {
+            decimal_from_i128(v, *s).map(Some)
+        }),
+        DataType::Decimal256(_, s) => sink.encode(arr.as_primitive::<Decimal256Type>(), |v| {
+            decimal_from_i256(v, *s).map(Some)
+        }),
+        DataType::Utf8 if *sink.value_type() == Type::CHAR => {
+            sink.encode(arr.as_string::<i32>(), |v| ok(PgChar(v)))
+        }
+        DataType::Utf8 => sink.encode(arr.as_string::<i32>(), ok),
+        DataType::LargeUtf8 => sink.encode(arr.as_string::<i64>(), ok),
+        DataType::Utf8View => sink.encode(arr.as_string_view(), ok),
+        DataType::Binary => sink.encode(arr.as_binary::<i32>(), ok),
+        DataType::LargeBinary => sink.encode(arr.as_binary::<i64>(), ok),
+        DataType::BinaryView => sink.encode(arr.as_binary_view(), ok),
+        DataType::FixedSizeBinary(_) if *sink.value_type() == Type::UUID => sink
+            .encode(arr.as_fixed_size_binary(), |v| {
+                PgUuid::from_slice(v).map(Some)
+            }),
+        DataType::FixedSizeBinary(_) => sink.encode(arr.as_fixed_size_binary(), ok),
+        DataType::Date32 => encode_dates::<Date32Type>(sink, arr),
+        DataType::Date64 => encode_dates::<Date64Type>(sink, arr),
+        DataType::Time32(TimeUnit::Second) => encode_times::<Time32SecondType>(sink, arr),
+        DataType::Time32(TimeUnit::Millisecond) => encode_times::<Time32MillisecondType>(sink, arr),
+        DataType::Time64(TimeUnit::Microsecond) => encode_times::<Time64MicrosecondType>(sink, arr),
+        DataType::Time64(TimeUnit::Nanosecond) => encode_times::<Time64NanosecondType>(sink, arr),
+        DataType::Timestamp(unit, tz) => {
+            let tz = tz
+                .as_deref()
+                .map(Tz::from_str)
+                .transpose()
+                .map_err(ToSqlError::from)?;
+            match unit {
+                TimeUnit::Second => encode_timestamps::<TimestampSecondType>(sink, arr, tz),
+                TimeUnit::Millisecond => {
+                    encode_timestamps::<TimestampMillisecondType>(sink, arr, tz)
+                }
+                TimeUnit::Microsecond => {
+                    encode_timestamps::<TimestampMicrosecondType>(sink, arr, tz)
+                }
+                TimeUnit::Nanosecond => encode_timestamps::<TimestampNanosecondType>(sink, arr, tz),
+            }
+        }
+        DataType::Duration(TimeUnit::Second) => {
+            encode_durations::<DurationSecondType>(sink, arr, |v| v * 1_000_000)
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            encode_durations::<DurationMillisecondType>(sink, arr, |v| v * 1_000)
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            encode_durations::<DurationMicrosecondType>(sink, arr, |v| v)
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            encode_durations::<DurationNanosecondType>(sink, arr, |v| v / 1_000)
+        }
+        DataType::Interval(IntervalUnit::YearMonth) => sink
+            .encode(arr.as_primitive::<IntervalYearMonthType>(), |v| {
+                ok(PgInterval::new(v, 0, 0))
+            }),
+        DataType::Interval(IntervalUnit::DayTime) => {
+            sink.encode(arr.as_primitive::<IntervalDayTimeType>(), |v| {
+                let (days, millis) = IntervalDayTimeType::to_parts(v);
+                ok(PgInterval::new(0, days, i64::from(millis) * 1_000))
+            })
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            sink.encode(arr.as_primitive::<IntervalMonthDayNanoType>(), |v| {
+                let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(v);
+                ok(PgInterval::new(months, days, nanos / 1_000))
+            })
+        }
+        data_type => Err(PgWireError::ApiError(ToSqlError::from(format!(
+            "Unsupported Datatype {data_type} and array {arr:?}"
+        )))),
+    }
+}
+
+/// Encodes the dates of `arr`.
+fn encode_dates<T: ArrowPrimitiveType>(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()>
+where
+    i64: From<T::Native>,
+{
+    sink.encode(arr.as_primitive::<T>(), |v| Ok(as_date::<T>(v.into())))
+}
+
+/// Encodes the times of day of `arr`.
+fn encode_times<T: ArrowPrimitiveType>(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()>
+where
+    i64: From<T::Native>,
+{
+    sink.encode(arr.as_primitive::<T>(), |v| Ok(as_time::<T>(v.into())))
+}
+
+/// Encodes the durations of `arr` as intervals, `to_micros` converting them to
+/// microseconds.
+fn encode_durations<T: ArrowPrimitiveType<Native = i64>>(
+    sink: impl ValueSink,
+    arr: &dyn Array,
+    to_micros: impl Fn(i64) -> i64,
+) -> PgWireResult<()> {
+    sink.encode(arr.as_primitive::<T>(), |v| {
+        ok(PgInterval::new(0, 0, to_micros(v)))
+    })
+}
+
+/// Encodes the timestamps of `arr`, as `timestamptz` if they have a time zone.
+fn encode_timestamps<T: ArrowTimestampType>(
+    sink: impl ValueSink,
+    arr: &dyn Array,
+    tz: Option<Tz>,
+) -> PgWireResult<()> {
+    if let Some(tz) = tz {
+        sink.encode(arr.as_primitive::<T>(), |v| {
+            Ok(as_datetime_with_timezone::<T>(v, tz).map(|dt| dt.fixed_offset()))
+        })
+    } else {
+        sink.encode(arr.as_primitive::<T>(), |v| Ok(as_datetime::<T>(v)))
+    }
+}
+
+/// Encodes the elements of a list value as a Postgres array.
+pub fn encode_list<T: Encoder>(
+    encoder: &mut T,
+    arr: ArrayRef,
+    pg_field: &FieldInfo,
+) -> PgWireResult<()> {
+    match arr.data_type() {
+        DataType::Struct(arrow_fields) => encode_structs(encoder, &arr, arrow_fields, pg_field),
+        DataType::Dictionary(_, value_type) => {
+            let values = cast(&arr, value_type).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+            encode_list(encoder, values, pg_field)
+        }
+        _ => encode_values(ArrayElements { encoder, pg_field }, arr.as_ref()),
+    }
 }
 
 pub fn encode_value<T: Encoder>(
@@ -584,245 +628,7 @@ pub fn encode_value<T: Encoder>(
         return encode_pg_vector(encoder, arr, idx, kind, pg_field);
     }
 
-    // Postgres internal `"char"` columns (pg.typtype, ...): wire type CHAR with
-    // char-specific binary/text encoding.
-    if crate::datatypes::is_pg_char_field(arrow_field) {
-        return encode_pg_char(encoder, arr, idx, pg_field);
-    }
-
-    // Postgres `oid` columns are `u32` on the wire but stored as Arrow Int32.
-    // Over the binary protocol the value must be sent as `u32` (the `i32` ToSql
-    // impl does not accept the OID type); text keeps the existing Int32 path.
-    if pg_field.format() == FieldFormat::Binary
-        && matches!(arrow_type, DataType::Int32)
-        && arrow_field
-            .metadata()
-            .get(crate::datatypes::PG_OID_ALIAS_KEY)
-            .is_some_and(|kind| kind == "oid")
-    {
-        return encode_pg_oid_binary(encoder, arr, idx, pg_field);
-    }
-
     match arrow_type {
-        DataType::Null => encoder.encode_field(&None::<i8>, pg_field)?,
-        DataType::Boolean => encoder.encode_field(&get_bool_value(arr, idx), pg_field)?,
-        DataType::Int8 => encoder.encode_field(&get_i8_value(arr, idx), pg_field)?,
-        DataType::Int16 => encoder.encode_field(&get_i16_value(arr, idx), pg_field)?,
-        DataType::Int32 => encoder.encode_field(&get_i32_value(arr, idx), pg_field)?,
-        DataType::Int64 => encoder.encode_field(&get_i64_value(arr, idx), pg_field)?,
-        DataType::UInt8 => {
-            encoder.encode_field(&(get_u8_value(arr, idx).map(|x| x as i16)), pg_field)?
-        }
-        DataType::UInt16 => {
-            encoder.encode_field(&(get_u16_value(arr, idx).map(|x| x as i32)), pg_field)?
-        }
-        DataType::UInt32 => {
-            encoder.encode_field(&get_u32_value(arr, idx).map(|x| x as i64), pg_field)?
-        }
-        DataType::UInt64 => encoder.encode_field(&get_u64_as_decimal_value(arr, idx), pg_field)?,
-        DataType::Float16 => {
-            let array = arr.as_primitive::<Float16Type>();
-            let value = array.is_valid(idx).then(|| array.value(idx).to_f32());
-            encoder.encode_field(&value, pg_field)?
-        }
-        DataType::Float32 => encoder.encode_field(&get_f32_value(arr, idx), pg_field)?,
-        DataType::Float64 => encoder.encode_field(&get_f64_value(arr, idx), pg_field)?,
-        DataType::Decimal128(_, s) => {
-            encoder.encode_field(&get_numeric_128_value(arr, idx, *s)?, pg_field)?
-        }
-        DataType::Decimal256(_, s) => {
-            let array = arr.as_primitive::<Decimal256Type>();
-            let value = array
-                .is_valid(idx)
-                .then(|| decimal_from_i256(array.value(idx), *s))
-                .transpose()?;
-            encoder.encode_field(&value, pg_field)?
-        }
-        DataType::Utf8 => encoder.encode_field(&get_utf8_value(arr, idx), pg_field)?,
-        DataType::Utf8View => encoder.encode_field(&get_utf8_view_value(arr, idx), pg_field)?,
-        DataType::BinaryView => encoder.encode_field(&get_binary_view_value(arr, idx), pg_field)?,
-        DataType::LargeUtf8 => encoder.encode_field(&get_large_utf8_value(arr, idx), pg_field)?,
-        DataType::Binary => encoder.encode_field(&get_binary_value(arr, idx), pg_field)?,
-        DataType::LargeBinary => {
-            encoder.encode_field(&get_large_binary_value(arr, idx), pg_field)?
-        }
-        DataType::FixedSizeBinary(_) if *pg_field.datatype() == Type::UUID => {
-            let value = get_fixed_size_binary_value(arr, idx)
-                .map(PgUuid::from_slice)
-                .transpose()?;
-            encoder.encode_field(&value, pg_field)?
-        }
-        DataType::FixedSizeBinary(_) => {
-            encoder.encode_field(&get_fixed_size_binary_value(arr, idx), pg_field)?
-        }
-        DataType::Date32 => encoder.encode_field(&get_date32_value(arr, idx), pg_field)?,
-        DataType::Date64 => encoder.encode_field(&get_date64_value(arr, idx), pg_field)?,
-        DataType::Time32(unit) => match unit {
-            TimeUnit::Second => {
-                encoder.encode_field(&get_time32_second_value(arr, idx), pg_field)?
-            }
-            TimeUnit::Millisecond => {
-                encoder.encode_field(&get_time32_millisecond_value(arr, idx), pg_field)?
-            }
-            _ => {}
-        },
-        DataType::Time64(unit) => match unit {
-            TimeUnit::Microsecond => {
-                encoder.encode_field(&get_time64_microsecond_value(arr, idx), pg_field)?
-            }
-            TimeUnit::Nanosecond => {
-                encoder.encode_field(&get_time64_nanosecond_value(arr, idx), pg_field)?
-            }
-            _ => {}
-        },
-        DataType::Timestamp(unit, timezone) => match unit {
-            TimeUnit::Second => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<NaiveDateTime>, pg_field);
-                }
-                let ts_array = arr.as_any().downcast_ref::<TimestampSecondArray>().unwrap();
-                if let Some(tz) = timezone {
-                    let tz = Tz::from_str(tz.as_ref()).map_err(ToSqlError::from)?;
-                    let value = ts_array
-                        .value_as_datetime_with_tz(idx, tz)
-                        .map(|d| d.fixed_offset());
-
-                    encoder.encode_field(&value, pg_field)?;
-                } else {
-                    let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&value, pg_field)?;
-                }
-            }
-            TimeUnit::Millisecond => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<NaiveDateTime>, pg_field);
-                }
-                let ts_array = arr
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .unwrap();
-                if let Some(tz) = timezone {
-                    let tz = Tz::from_str(tz.as_ref()).map_err(ToSqlError::from)?;
-                    let value = ts_array
-                        .value_as_datetime_with_tz(idx, tz)
-                        .map(|d| d.fixed_offset());
-                    encoder.encode_field(&value, pg_field)?;
-                } else {
-                    let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&value, pg_field)?;
-                }
-            }
-            TimeUnit::Microsecond => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<NaiveDateTime>, pg_field);
-                }
-                let ts_array = arr
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .unwrap();
-                if let Some(tz) = timezone {
-                    let tz = Tz::from_str(tz.as_ref()).map_err(ToSqlError::from)?;
-                    let value = ts_array
-                        .value_as_datetime_with_tz(idx, tz)
-                        .map(|d| d.fixed_offset());
-                    encoder.encode_field(&value, pg_field)?;
-                } else {
-                    let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&value, pg_field)?;
-                }
-            }
-            TimeUnit::Nanosecond => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<NaiveDateTime>, pg_field);
-                }
-                let ts_array = arr
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .unwrap();
-                if let Some(tz) = timezone {
-                    let tz = Tz::from_str(tz.as_ref()).map_err(ToSqlError::from)?;
-                    let value = ts_array
-                        .value_as_datetime_with_tz(idx, tz)
-                        .map(|d| d.fixed_offset());
-                    encoder.encode_field(&value, pg_field)?;
-                } else {
-                    let value = ts_array.value_as_datetime(idx);
-                    encoder.encode_field(&value, pg_field)?;
-                }
-            }
-        },
-        DataType::Interval(interval_unit) => match interval_unit {
-            IntervalUnit::YearMonth => {
-                let interval_array = arr
-                    .as_any()
-                    .downcast_ref::<IntervalYearMonthArray>()
-                    .unwrap();
-                let months = IntervalYearMonthType::to_months(interval_array.value(idx));
-                encoder.encode_field(&PgInterval::new(months, 0, 0), pg_field)?;
-            }
-            IntervalUnit::DayTime => {
-                let interval_array = arr.as_any().downcast_ref::<IntervalDayTimeArray>().unwrap();
-                let (days, millis) = IntervalDayTimeType::to_parts(interval_array.value(idx));
-                encoder
-                    .encode_field(&PgInterval::new(0, days, millis as i64 * 1000i64), pg_field)?;
-            }
-            IntervalUnit::MonthDayNano => {
-                let interval_array = arr
-                    .as_any()
-                    .downcast_ref::<IntervalMonthDayNanoArray>()
-                    .unwrap();
-                let (months, days, nanoseconds) =
-                    IntervalMonthDayNanoType::to_parts(interval_array.value(idx));
-
-                encoder.encode_field(
-                    &PgInterval::new(months, days, nanoseconds / 1000i64),
-                    pg_field,
-                )?;
-            }
-        },
-        DataType::Duration(unit) => match unit {
-            TimeUnit::Second => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<PgInterval>, pg_field);
-                }
-                let duration_array = arr.as_any().downcast_ref::<DurationSecondArray>().unwrap();
-                let microseconds = duration_array.value(idx) * 1_000_000i64;
-                encoder.encode_field(&PgInterval::new(0, 0, microseconds), pg_field)?;
-            }
-            TimeUnit::Millisecond => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<PgInterval>, pg_field);
-                }
-                let duration_array = arr
-                    .as_any()
-                    .downcast_ref::<DurationMillisecondArray>()
-                    .unwrap();
-                let microseconds = duration_array.value(idx) * 1_000i64;
-                encoder.encode_field(&PgInterval::new(0, 0, microseconds), pg_field)?;
-            }
-            TimeUnit::Microsecond => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<PgInterval>, pg_field);
-                }
-                let duration_array = arr
-                    .as_any()
-                    .downcast_ref::<DurationMicrosecondArray>()
-                    .unwrap();
-                let microseconds = duration_array.value(idx);
-                encoder.encode_field(&PgInterval::new(0, 0, microseconds), pg_field)?;
-            }
-            TimeUnit::Nanosecond => {
-                if arr.is_null(idx) {
-                    return encoder.encode_field(&None::<PgInterval>, pg_field);
-                }
-                let duration_array = arr
-                    .as_any()
-                    .downcast_ref::<DurationNanosecondArray>()
-                    .unwrap();
-                let microseconds = duration_array.value(idx) / 1_000i64;
-                encoder.encode_field(&PgInterval::new(0, 0, microseconds), pg_field)?;
-            }
-        },
         DataType::List(_)
         | DataType::FixedSizeList(_, _)
         | DataType::LargeList(_)
@@ -832,81 +638,106 @@ pub fn encode_value<T: Encoder>(
                 return encoder.encode_field(&None::<&[i8]>, pg_field);
             }
             let values = match arrow_type {
+                DataType::List(_) => arr.as_list::<i32>().value(idx),
                 DataType::FixedSizeList(_, _) => arr.as_fixed_size_list().value(idx),
                 DataType::LargeList(_) => arr.as_list::<i64>().value(idx),
                 DataType::ListView(_) => arr.as_list_view::<i32>().value(idx),
                 DataType::LargeListView(_) => arr.as_list_view::<i64>().value(idx),
-                _ => arr.as_list::<i32>().value(idx),
+                _ => unreachable!("matched by the outer arm"),
             };
-            encode_list(encoder, values, pg_field)?
+            encode_list(encoder, values, pg_field)
         }
-        DataType::Struct(arrow_fields) => encode_struct(encoder, arr, idx, arrow_fields, pg_field)?,
-        DataType::Dictionary(_, value_type) => {
-            if arr.is_null(idx) {
-                return encoder.encode_field(&None::<i8>, pg_field);
-            }
-            // Get the dictionary values and the mapped row index
-            macro_rules! get_dict_values_and_index {
-                ($key_type:ty) => {
-                    arr.as_any()
-                        .downcast_ref::<DictionaryArray<$key_type>>()
-                        .map(|dict| (dict.values(), dict.keys().value(idx) as usize))
+        // Avoids building a null array per row in `encode_values`.
+        DataType::Null => encoder.encode_field(&None::<&str>, pg_field),
+        DataType::Struct(arrow_fields) => encode_struct(encoder, arr, idx, arrow_fields, pg_field),
+        DataType::Dictionary(_, value_type) => downcast_dictionary_array!(
+            arr => {
+                let Some(key) = arr.key(idx) else {
+                    return encoder.encode_field(&None::<i8>, pg_field);
                 };
+                let inner_arrow_field = Field::new(pg_field.name(), *value_type.clone(), true);
+                encode_value(encoder, arr.values(), key, &inner_arrow_field, pg_field)
             }
-
-            // Try to extract values using different key types
-            let (values, idx) = get_dict_values_and_index!(Int8Type)
-                .or_else(|| get_dict_values_and_index!(Int16Type))
-                .or_else(|| get_dict_values_and_index!(Int32Type))
-                .or_else(|| get_dict_values_and_index!(Int64Type))
-                .or_else(|| get_dict_values_and_index!(UInt8Type))
-                .or_else(|| get_dict_values_and_index!(UInt16Type))
-                .or_else(|| get_dict_values_and_index!(UInt32Type))
-                .or_else(|| get_dict_values_and_index!(UInt64Type))
-                .ok_or_else(|| {
-                    ToSqlError::from(format!(
-                        "Unsupported dictionary key type for value type {value_type}"
-                    ))
-                })?;
-
-            let inner_arrow_field = Field::new(pg_field.name(), *value_type.clone(), true);
-
-            encode_value(encoder, values, idx, &inner_arrow_field, pg_field)?
-        }
-        _ => {
-            return Err(PgWireError::ApiError(ToSqlError::from(format!(
-                "Unsupported Datatype {} and array {:?}",
-                arr.data_type(),
-                arr
-            ))));
-        }
+            key_type => Err(PgWireError::ApiError(ToSqlError::from(format!(
+                "Unsupported dictionary key type {key_type}"
+            )))),
+        ),
+        _ => encode_values(
+            SingleValue {
+                encoder,
+                idx,
+                pg_field,
+            },
+            arr.as_ref(),
+        ),
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use arrow::buffer::NullBuffer;
-    use bytes::BytesMut;
-    use pgwire::{api::results::FieldFormat, types::format::FormatOptions};
-    use postgres_types::Type;
+    use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow_schema::extension::{Json, Uuid};
+    use chrono::{DateTime, FixedOffset, NaiveDateTime, NaiveTime};
+    use pgwire::api::results::FieldFormat;
+    use postgres_types::{FromSql, Type};
+
+    use crate::datatypes::field_into_pg_type;
 
     use super::*;
+
+    /// Wraps `values` in a single-row list column with an element field built by
+    /// `element`.
+    fn list_column(values: ArrayRef, element: impl FnOnce(Field) -> Field) -> ArrayRef {
+        let element = element(Field::new_list_field(values.data_type().clone(), true));
+        Arc::new(ListArray::new(
+            Arc::new(element),
+            OffsetBuffer::from_lengths([values.len()]),
+            values,
+            None,
+        ))
+    }
+
+    /// The encoded value of the row `idx` of the column as `pg_type`.
+    fn encode_as(
+        column: &ArrayRef,
+        idx: usize,
+        pg_type: Type,
+        format: FieldFormat,
+    ) -> PgWireResult<Vec<u8>> {
+        let field = Field::new("x", column.data_type().clone(), true);
+        let pg_field = FieldInfo::new("x".to_string(), None, None, pg_type, format);
+        let mut encoder = DataRowEncoder::new(Arc::new(vec![pg_field.clone()]));
+        encode_value(&mut encoder, column, idx, &field, &pg_field)?;
+        // Skips the 4-byte length prefix of the single encoded column.
+        Ok(encoder.take_row().data[4..].to_vec())
+    }
+
+    /// The Postgres type of the column and the encoded value of its first row.
+    fn encode(column: &ArrayRef, format: FieldFormat) -> PgWireResult<(Type, Vec<u8>)> {
+        let field = Arc::new(Field::new("x", column.data_type().clone(), true));
+        let pg_type = field_into_pg_type(&field)?;
+        let bytes = encode_as(column, 0, pg_type.clone(), format)?;
+        Ok((pg_type, bytes))
+    }
+
+    /// The text encoding of the first row of the column.
+    fn encode_text(column: &ArrayRef) -> String {
+        String::from_utf8(encode(column, FieldFormat::Text).unwrap().1).unwrap()
+    }
+
+    /// Encodes the first row of the column in binary and decodes it back as `T`.
+    fn round_trip<T: for<'a> FromSql<'a>>(column: &ArrayRef) -> (Type, T) {
+        let (pg_type, bytes) = encode(column, FieldFormat::Binary).unwrap();
+        let value = T::from_sql(&pg_type, &bytes).unwrap();
+        (pg_type, value)
+    }
 
     #[test]
     fn encodes_fixed_size_binary() {
         let uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
         let arr: Arc<dyn Array> =
             Arc::new(FixedSizeBinaryArray::try_from_iter([uuid.as_bytes()].into_iter()).unwrap());
-        let arrow_field = Field::new("x", DataType::FixedSizeBinary(16), true);
-        let encode = |pg_type, format| {
-            let pg_field = FieldInfo::new("x".to_string(), None, None, pg_type, format);
-            let mut encoder = DataRowEncoder::new(Arc::new(vec![pg_field.clone()]));
-            encode_value(&mut encoder, &arr, 0, &arrow_field, &pg_field).unwrap();
-            // Skips the 4-byte length prefix of the single encoded column.
-            encoder.take_row().data[4..].to_vec()
-        };
+        let encode = |pg_type, format| encode_as(&arr, 0, pg_type, format).unwrap();
 
         assert_eq!(encode(Type::BYTEA, FieldFormat::Binary), uuid.as_bytes());
         assert_eq!(encode(Type::UUID, FieldFormat::Binary), uuid.as_bytes());
@@ -918,58 +749,21 @@ mod tests {
 
     #[test]
     fn encodes_dictionary_array() {
-        #[derive(Default)]
-        struct MockEncoder {
-            encoded_value: String,
-        }
-
-        impl Encoder for MockEncoder {
-            type Item = String;
-
-            fn encode_field<T>(&mut self, value: &T, pg_field: &FieldInfo) -> PgWireResult<()>
-            where
-                T: ToSql + ToSqlText + Sized,
-            {
-                let mut bytes = BytesMut::new();
-                let _sql_text =
-                    value.to_sql_text(pg_field.datatype(), &mut bytes, &FormatOptions::default());
-                let string = String::from_utf8(bytes.to_vec());
-                self.encoded_value = string.unwrap();
-                Ok(())
-            }
-
-            fn take_row(&mut self) -> Self::Item {
-                std::mem::take(&mut self.encoded_value)
-            }
-        }
-
         let val = "~!@&$[]()@@!!";
         let value = StringArray::from_iter_values([val]);
         let keys = Int8Array::from_iter_values([0, 0, 0, 0]);
         let dict_arr: Arc<dyn Array> =
             Arc::new(DictionaryArray::<Int8Type>::try_new(keys, Arc::new(value)).unwrap());
-
-        let mut encoder = MockEncoder::default();
-
-        let arrow_field = Field::new(
-            "x",
-            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
-            true,
+        assert_eq!(
+            encode_as(&dict_arr, 2, Type::TEXT, FieldFormat::Text).unwrap(),
+            val.as_bytes()
         );
-        let pg_field = FieldInfo::new("x".to_string(), None, None, Type::TEXT, FieldFormat::Text);
-        let result = encode_value(&mut encoder, &dict_arr, 2, &arrow_field, &pg_field);
-
-        assert!(result.is_ok());
-
-        assert!(encoder.encoded_value == val);
     }
 
     #[test]
-    fn encode_struct_null_emits_field() {
-        // Regression test: encode_struct must call encoder.encode_field for
-        // NULL struct values so a NULL indicator is written to the DataRow.
-        // Previously it returned Ok(()) without encoding, corrupting the
-        // column count.
+    fn encodes_null_struct_as_one_field() {
+        // A NULL struct must still emit exactly one field (a NULL indicator),
+        // otherwise the DataRow column count would be wrong.
 
         #[derive(Default)]
         struct CountingEncoder {
@@ -1017,98 +811,258 @@ mod tests {
     }
 
     #[test]
+    fn encodes_char_and_oid() {
+        let chars: ArrayRef = Arc::new(StringArray::from(vec!["r"]));
+        let dict_chars: ArrayRef = Arc::new(
+            vec![Some("r")]
+                .into_iter()
+                .collect::<DictionaryArray<Int8Type>>(),
+        );
+        for column in [&chars, &dict_chars] {
+            assert_eq!(
+                encode_as(column, 0, Type::CHAR, FieldFormat::Binary).unwrap(),
+                [b'r']
+            );
+            assert_eq!(
+                encode_as(column, 0, Type::CHAR, FieldFormat::Text).unwrap(),
+                b"r"
+            );
+        }
+
+        let oids: ArrayRef = Arc::new(Int32Array::from(vec![-1]));
+        assert_eq!(
+            encode_as(&oids, 0, Type::OID, FieldFormat::Binary).unwrap(),
+            u32::MAX.to_be_bytes()
+        );
+        assert_eq!(
+            encode_as(&oids, 0, Type::OID, FieldFormat::Text).unwrap(),
+            u32::MAX.to_string().as_bytes()
+        );
+    }
+
+    #[test]
     fn encodes_null_list_as_text_array() {
-        // Regression: `ARRAY[NULL]` (a List whose element type is Null) must
-        // be encoded as a `text[]` value `{NULL}`, aligning with postgres
-        // rather than emitting a SQL NULL.
-        #[derive(Default)]
-        struct TextEncoder {
-            encoded_value: String,
-        }
+        // `ARRAY[NULL]` (a List whose element type is Null) is a `text[]`
+        // value `{NULL}` in Postgres, not a SQL NULL.
+        let column = list_column(Arc::new(NullArray::new(1)), |f| f);
+        let (pg_type, bytes) = encode(&column, FieldFormat::Text).unwrap();
+        assert_eq!(pg_type, Type::TEXT_ARRAY);
+        assert_eq!(bytes, b"{NULL}");
+    }
 
-        impl Encoder for TextEncoder {
-            type Item = String;
+    #[test]
+    fn encodes_times() {
+        let time = |column: ArrayRef| round_trip::<NaiveTime>(&column).1;
+        assert_eq!(
+            time(Arc::new(Time32SecondArray::from_iter_values([3723]))),
+            NaiveTime::from_hms_opt(1, 2, 3).unwrap()
+        );
+        assert_eq!(
+            time(Arc::new(Time32MillisecondArray::from_iter_values([
+                3723001
+            ]))),
+            NaiveTime::from_hms_milli_opt(1, 2, 3, 1).unwrap()
+        );
+        assert_eq!(
+            time(Arc::new(Time64MicrosecondArray::from_iter_values([
+                3723001001
+            ]))),
+            NaiveTime::from_hms_micro_opt(1, 2, 3, 1001).unwrap()
+        );
+        // Postgres times have a microsecond precision.
+        assert_eq!(
+            time(Arc::new(Time64NanosecondArray::from_iter_values([
+                3723001001001
+            ]))),
+            NaiveTime::from_hms_micro_opt(1, 2, 3, 1001).unwrap()
+        );
+    }
 
-            fn encode_field<T>(&mut self, value: &T, pg_field: &FieldInfo) -> PgWireResult<()>
-            where
-                T: ToSql + ToSqlText + Sized,
-            {
-                let mut bytes = BytesMut::new();
-                value
-                    .to_sql_text(pg_field.datatype(), &mut bytes, &FormatOptions::default())
-                    .unwrap();
-                self.encoded_value = String::from_utf8(bytes.to_vec()).unwrap();
-                Ok(())
-            }
+    #[test]
+    fn encodes_null_interval_as_null() {
+        let column: ArrayRef = Arc::new(IntervalYearMonthArray::from(vec![None::<i32>]));
+        let (pg_type, bytes) = encode(&column, FieldFormat::Binary).unwrap();
+        assert_eq!(pg_type, Type::INTERVAL);
+        // A NULL is only its -1 length prefix, so nothing follows it.
+        assert_eq!(bytes, b"");
+    }
 
-            fn take_row(&mut self) -> Self::Item {
-                std::mem::take(&mut self.encoded_value)
-            }
-        }
+    #[test]
+    fn encodes_float16_elements() {
+        let values = Float32Array::from(vec![Some(1.5), None]);
+        let values = cast(&values, &DataType::Float16).unwrap();
+        assert_eq!(
+            round_trip::<Vec<Option<f32>>>(&list_column(values, |f| f)),
+            (Type::FLOAT4_ARRAY, vec![Some(1.5), None])
+        );
+    }
 
-        // Build a single-row ListArray whose element type is Null, mirroring
-        // DataFusion's `array[null]` output.
-        let list_field = Arc::new(Field::new_list_field(DataType::Null, true));
-        let offsets = arrow::buffer::OffsetBuffer::<i32>::from_lengths([1]);
-        let values = Arc::new(NullArray::new(1)) as Arc<dyn Array>;
-        let list_arr: Arc<dyn Array> =
-            Arc::new(ListArray::new(list_field.clone(), offsets, values, None));
+    #[test]
+    fn encodes_fixed_size_binary_elements() {
+        let values = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some([1u8, 2]), None].into_iter(),
+                2,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            round_trip::<Vec<Option<Vec<u8>>>>(&list_column(values, |f| f)),
+            (Type::BYTEA_ARRAY, vec![Some(vec![1, 2]), None])
+        );
+    }
 
-        let arrow_field = Field::new("c", DataType::List(list_field), true);
-        let pg_field = FieldInfo::new(
-            "c".to_string(),
-            None,
-            None,
-            Type::TEXT_ARRAY,
-            FieldFormat::Text,
+    #[test]
+    fn encodes_uuid_elements() {
+        let uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+        let values: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(uuid.into_bytes()), None].into_iter(),
+                16,
+            )
+            .unwrap(),
+        );
+        let column = list_column(values, |f| f.with_extension_type(Uuid));
+        assert_eq!(
+            round_trip::<Vec<Option<uuid::Uuid>>>(&column),
+            (Type::UUID_ARRAY, vec![Some(uuid), None])
+        );
+        assert_eq!(encode_text(&column), format!("{{{uuid},NULL}}"));
+    }
+
+    #[test]
+    fn encodes_json_elements() {
+        let values = Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#), None]));
+        let column = list_column(values, |f| f.with_extension_type(Json::default()));
+        let (pg_type, bytes) = encode(&column, FieldFormat::Text).unwrap();
+        assert_eq!(pg_type, Type::JSON_ARRAY);
+        assert_eq!(bytes, br#"{"{\"a\":1}",NULL}"#);
+    }
+
+    #[test]
+    fn encodes_dictionary_elements() {
+        let values = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![Some(0), None, Some(1), Some(0)]),
+                Arc::new(StringArray::from(vec!["a", "b,c"])),
+            )
+            .unwrap(),
+        );
+        let column = list_column(values, |f| f);
+        assert_eq!(encode_text(&column), r#"{a,NULL,"b,c",a}"#);
+        assert_eq!(
+            round_trip::<Vec<Option<String>>>(&column),
+            (
+                Type::TEXT_ARRAY,
+                vec![
+                    Some("a".to_string()),
+                    None,
+                    Some("b,c".to_string()),
+                    Some("a".to_string())
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn encodes_decimal128_elements_with_negative_scale() {
+        let values = Arc::new(
+            Decimal128Array::from(vec![Some(12), None])
+                .with_precision_and_scale(5, -2)
+                .unwrap(),
+        );
+        assert_eq!(
+            round_trip::<Vec<Option<Decimal>>>(&list_column(values, |f| f)),
+            (Type::NUMERIC_ARRAY, vec![Some(Decimal::from(1200)), None])
+        );
+    }
+
+    #[test]
+    fn fails_on_decimal128_elements_with_too_large_scale() {
+        let values: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![1])
+                .with_precision_and_scale(38, 30)
+                .unwrap(),
+        );
+        assert!(encode(&list_column(values, |f| f), FieldFormat::Binary).is_err());
+    }
+
+    #[test]
+    fn encodes_decimal256_elements() {
+        let values = Arc::new(
+            Decimal256Array::from(vec![Some(i256::from_i128(-12_345)), None])
+                .with_precision_and_scale(40, 2)
+                .unwrap(),
+        );
+        assert_eq!(
+            round_trip::<Vec<Option<Decimal>>>(&list_column(values, |f| f)),
+            (
+                Type::NUMERIC_ARRAY,
+                vec![Some(Decimal::new(-12_345, 2)), None]
+            )
+        );
+    }
+
+    #[test]
+    fn encodes_timestamp_elements() {
+        let values = Arc::new(TimestampSecondArray::from(vec![Some(1_700_000_000), None]));
+        let expected = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(
+            round_trip::<Vec<Option<NaiveDateTime>>>(&list_column(values, |f| f)),
+            (
+                Type::TIMESTAMP_ARRAY,
+                vec![Some(expected.naive_utc()), None]
+            )
         );
 
-        let mut encoder = TextEncoder::default();
-        let result = encode_value(&mut encoder, &list_arr, 0, &arrow_field, &pg_field);
-        assert!(result.is_ok());
-        assert_eq!(encoder.encoded_value, "{NULL}");
+        let values = Arc::new(
+            TimestampSecondArray::from(vec![Some(1_700_000_000), None]).with_timezone("+01:00"),
+        );
+        assert_eq!(
+            round_trip::<Vec<Option<DateTime<FixedOffset>>>>(&list_column(values, |f| f)),
+            (
+                Type::TIMESTAMPTZ_ARRAY,
+                vec![Some(expected.fixed_offset()), None]
+            )
+        );
     }
 
     #[test]
-    fn test_get_time32_second_value() {
-        let array = Time32SecondArray::from_iter_values([3723_i32]);
-        let array: Arc<dyn Array> = Arc::new(array);
-        let value = get_time32_second_value(&array, 0);
-        assert_eq!(value, NaiveTime::from_hms_opt(1, 2, 3));
+    fn encodes_float16_and_decimal256_values() {
+        let float16 = cast(&Float32Array::from(vec![1.5]), &DataType::Float16).unwrap();
+        assert_eq!(encode(&float16, FieldFormat::Text).unwrap().1, b"1.5");
+        let decimal256: ArrayRef = Arc::new(
+            Decimal256Array::from(vec![i256::from_i128(-12_345)])
+                .with_precision_and_scale(40, 2)
+                .unwrap(),
+        );
+        assert_eq!(
+            encode(&decimal256, FieldFormat::Text).unwrap().1,
+            b"-123.45"
+        );
     }
 
     #[test]
-    fn test_get_time32_millisecond_value() {
-        let array = Time32MillisecondArray::from_iter_values([3723001_i32]);
-        let array: Arc<dyn Array> = Arc::new(array);
-        let value = get_time32_millisecond_value(&array, 0);
-        assert_eq!(value, NaiveTime::from_hms_milli_opt(1, 2, 3, 1));
+    fn encodes_list_view_column() {
+        let values = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let column: ArrayRef = Arc::new(ListViewArray::new(
+            Arc::new(Field::new_list_field(DataType::Utf8, true)),
+            ScalarBuffer::from(vec![1]),
+            ScalarBuffer::from(vec![2]),
+            values,
+            None,
+        ));
+        let (pg_type, bytes) = encode(&column, FieldFormat::Text).unwrap();
+        assert_eq!(pg_type, Type::TEXT_ARRAY);
+        assert_eq!(bytes, b"{b,c}");
     }
-
-    #[test]
-    fn test_get_time64_microsecond_value() {
-        let array = Time64MicrosecondArray::from_iter_values([3723001001_i64]);
-        let array: Arc<dyn Array> = Arc::new(array);
-        let value = get_time64_microsecond_value(&array, 0);
-        assert_eq!(value, NaiveTime::from_hms_micro_opt(1, 2, 3, 1001));
-    }
-
-    #[test]
-    fn test_get_time64_nanosecond_value() {
-        let array = Time64NanosecondArray::from_iter_values([3723001001001_i64]);
-        let array: Arc<dyn Array> = Arc::new(array);
-        let value = get_time64_nanosecond_value(&array, 0);
-        assert_eq!(value, NaiveTime::from_hms_nano_opt(1, 2, 3, 1001001));
-    }
-
     #[cfg(feature = "pgvector")]
     mod vector {
-        use super::*;
-        use arrow::buffer::NullBuffer;
-        use bytes::BytesMut;
-        use pgwire::{api::results::FieldFormat, types::format::FormatOptions};
-        use postgres_types::Type;
         use std::collections::HashMap;
+
+        use pgwire::types::format::FormatOptions;
+
+        use super::*;
 
         #[derive(Default)]
         struct TextCapture {
@@ -1367,9 +1321,7 @@ mod tests {
 
         #[test]
         fn plain_fixed_size_list_encodes_as_float4_array() {
-            // Regression: FixedSizeList columns used to be downcast to
-            // ListArray and panic. A non-pgvector fixed-size float list must
-            // still encode (as a Postgres array).
+            // A non-pgvector fixed-size float list is a plain Postgres array.
             let values = Float32Array::from(vec![1.0, 2.0, 3.0]);
             let array: Arc<dyn Array> = Arc::new(
                 FixedSizeListArray::try_new(
