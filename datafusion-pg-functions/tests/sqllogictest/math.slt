@@ -227,27 +227,30 @@ SELECT round(cosd(90), 10)
 0.0
 
 # ---- tand ----
+# Rounded here and below: Postgres returns exactly 1, 30 and 60 for these
+# special angles, while plain to_radians/to_degrees is off in the last digit
+# (by an amount that varies by platform libm).
 query R
-SELECT tand(45)
+SELECT round(tand(45), 10)
 ----
-0.9999999999999999
+1.0
 
 # ---- cotd ----
 query R
-SELECT cotd(45)
+SELECT round(cotd(45), 10)
 ----
-1.0000000000000002
+1.0
 
 # ---- asind / acosd / atand / atan2d (inverse, results in degrees) ----
 query R
-SELECT asind(0.5)
+SELECT round(asind(0.5), 10)
 ----
-30.000000000000004
+30.0
 
 query R
-SELECT acosd(0.5)
+SELECT round(acosd(0.5), 10)
 ----
-60.00000000000001
+60.0
 
 query R
 SELECT atand(1.0)
@@ -348,6 +351,20 @@ query I
 SELECT width_bucket(CAST(NULL AS DOUBLE), 0.0, 10.0, 5)
 ----
 NULL
+
+# Operands on a bucket's lower boundary belong to that bucket
+# (PG: width_bucket(0.3, 0, 1, 10) = 4, although 0.3 / 0.1 < 3 in floats).
+query RI
+SELECT op, width_bucket(op, 0.0, 1.0, 10)
+FROM (VALUES (0.0), (0.3), (0.6), (0.7), (0.9), (1.0)) AS t(op)
+ORDER BY op
+----
+0.0 1
+0.3 4
+0.6 7
+0.7 8
+0.9 10
+1.0 11
 
 # ============================================================================
 # random_normal -- non-deterministic, test statistical properties
