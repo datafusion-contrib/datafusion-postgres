@@ -173,10 +173,12 @@ fn equal_width_bucket_f64(op: f64, low: f64, high: f64, count: i64) -> i64 {
     } else if op >= high {
         count + 1
     } else {
-        let step = (high - low) / count as f64;
-        let b = ((op - low) / step).floor() as i64 + 1;
-        // Clamp in case of float drift just at the boundary.
-        b.clamp(1, count)
+        // Multiplying before dividing keeps boundary operands exact
+        // (0.3 / (1.0 / 10) < 3, but 10 * 0.3 / 1.0 == 3).
+        let b = (count as f64 * (op - low) / (high - low)).floor() as i64 + 1;
+        // `op >= low` gives `b >= 1`; roundoff can push `op` just below
+        // `high` to `count + 1`.
+        b.min(count)
     }
 }
 
