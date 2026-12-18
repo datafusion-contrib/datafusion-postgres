@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 #[cfg(not(feature = "datafusion"))]
 use arrow::{datatypes::*, record_batch::RecordBatch};
-#[cfg(feature = "postgis")]
-use arrow_schema::extension::ExtensionType;
+use arrow_schema::extension::{ExtensionType, Json, Uuid};
 #[cfg(feature = "datafusion")]
 use datafusion::arrow::{datatypes::*, record_batch::RecordBatch};
 
@@ -137,15 +136,16 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
 pub const PG_OID_ALIAS_KEY: &str = "pg.oid_alias";
 
 /// Field metadata key marking an Arrow list/fixed-size-list field as a
-/// pgvector `vector` column.
+/// pgvector column.
 ///
 /// This is a **cross-crate contract**: the lower-level `arrow-pg` crate does
 /// not depend on `datafusion-pg-catalog`, which writes the metadata when it
-/// plans the `vector(n)` SQL type. Columns carrying this marker are reported to
-/// the client as the pgvector `vector` type and encoded using the pgvector text
+/// plans a pgvector SQL type such as `vector(n)` (see
+/// [`PgVectorKind::arrow_field`]). Columns carrying this marker are reported to
+/// the client as the pgvector type it names and encoded using the pgvector text
 /// format `[1,2,3]` instead of the ordinary Postgres array format `{1,2,3}`.
 ///
-/// The value is currently always `"vector"`.
+/// The value is a [`PgVectorKind`] name: `"vector"` or `"halfvec"`.
 #[cfg(feature = "pgvector")]
 pub const PG_VECTOR_KEY: &str = "pg.vector";
 
@@ -158,6 +158,97 @@ pub const PG_VECTOR_KEY: &str = "pg.vector";
 /// drivers expect. Adjust if you run against clients that hardcode another OID.
 #[cfg(feature = "pgvector")]
 pub const PG_VECTOR_TYPE_OID: u32 = 16385;
+
+/// Fixed OID reported for pgvector `halfvec` columns.
+///
+/// Like [`PG_VECTOR_TYPE_OID`], there is no canonical value: this is the next
+/// user-range OID, so it cannot be mistaken for a built-in type.
+#[cfg(feature = "pgvector")]
+pub const PG_HALFVEC_TYPE_OID: u32 = 16386;
+
+/// A pgvector type. All of them share the same wire layout (a dimension
+/// header followed by the elements) and the same `[1,2,3]` text format, and
+/// differ only in the precision of their elements.
+#[cfg(feature = "pgvector")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgVectorKind {
+    /// `vector`: IEEE single-precision elements.
+    Vector,
+    /// `halfvec`: IEEE half-precision elements.
+    HalfVec,
+}
+
+#[cfg(feature = "pgvector")]
+impl PgVectorKind {
+    pub const ALL: [Self; 2] = [Self::Vector, Self::HalfVec];
+
+    /// The pgvector type name, also used as the [`PG_VECTOR_KEY`] value.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vector => "vector",
+            Self::HalfVec => "halfvec",
+        }
+    }
+
+    pub fn oid(self) -> u32 {
+        match self {
+            Self::Vector => PG_VECTOR_TYPE_OID,
+            Self::HalfVec => PG_HALFVEC_TYPE_OID,
+        }
+    }
+
+    pub fn from_oid(oid: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.oid() == oid)
+    }
+
+    /// The kind with the type name `name`, which, like an unquoted SQL
+    /// identifier, is case-insensitive.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The kind named by the [`PG_VECTOR_KEY`] metadata of `field`, if any.
+    pub fn from_field(field: &Field) -> Option<Self> {
+        Self::from_name(field.metadata().get(PG_VECTOR_KEY)?)
+    }
+
+    /// An unnamed Arrow field for a column of this kind: a
+    /// `FixedSizeList(element_type, dim)` for a fixed dimension, else a
+    /// `List(element_type)`, marked with the [`PG_VECTOR_KEY`] metadata.
+    pub fn arrow_field(self, dim: Option<i32>) -> Field {
+        let element = Arc::new(Field::new_list_field(self.element_type(), true));
+        let data_type = if let Some(dim) = dim {
+            DataType::FixedSizeList(element, dim)
+        } else {
+            DataType::List(element)
+        };
+        Field::new("", data_type, true).with_metadata(std::collections::HashMap::from([(
+            PG_VECTOR_KEY.to_string(),
+            self.name().to_string(),
+        )]))
+    }
+
+    /// The pgwire [`Type`] reported for columns of this kind.
+    pub fn pg_type(self) -> Type {
+        Type::new(
+            self.name().to_string(),
+            self.oid(),
+            Kind::Simple,
+            "public".to_string(),
+        )
+    }
+
+    /// The Arrow type of the elements, which has the precision of the
+    /// elements in the binary wire format.
+    pub fn element_type(self) -> DataType {
+        match self {
+            Self::Vector => DataType::Float32,
+            Self::HalfVec => DataType::Float16,
+        }
+    }
+}
 
 /// Field metadata key marking a UTF-8 Arrow field that models a Postgres
 /// internal `"char"` column (e.g. `pg_type.typtype`).
@@ -209,23 +300,6 @@ pub fn is_pg_char_field(field: &Field) -> bool {
     field.metadata().get(PG_CHAR_KEY).is_some()
 }
 
-/// True when `field` carries the pgvector [`PG_VECTOR_KEY`] metadata marker.
-#[cfg(feature = "pgvector")]
-pub fn is_pg_vector_field(field: &Field) -> bool {
-    matches!(field.metadata().get(PG_VECTOR_KEY), Some(kind) if kind == "vector")
-}
-
-/// The pgwire [`Type`] reported for a pgvector `vector` column.
-#[cfg(feature = "pgvector")]
-pub fn pg_vector_type() -> Type {
-    Type::new(
-        "vector".to_string(),
-        PG_VECTOR_TYPE_OID,
-        Kind::Simple,
-        "public".to_string(),
-    )
-}
-
 pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
     // A `pg.oid_alias`-tagged Int32 field is reported as its Postgres alias
     // type (regtype -> OID 2206, regclass -> OID 2205, ...) instead of the
@@ -243,12 +317,12 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         return Ok(Type::CHAR);
     }
 
-    // A pg.vector-tagged list column is reported as the pgvector `vector` type
+    // A pg.vector-tagged list column is reported as the pgvector type it names
     // instead of the physical float4[] array, so RowDescription and result
     // schemas match a real pgvector backend.
     #[cfg(feature = "pgvector")]
-    if is_pg_vector_field(field) {
-        return Ok(pg_vector_type());
+    if let Some(kind) = PgVectorKind::from_field(field) {
+        return Ok(kind.pg_type());
     }
 
     let arrow_type = field.data_type();
@@ -281,6 +355,8 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         Some(geoarrow_schema::WktType::NAME) => Ok(Type::TEXT),
         #[cfg(feature = "postgis")]
         Some(geoarrow_schema::WkbType::NAME) => Ok(Type::TEXT),
+        Some(Json::NAME) => Ok(Type::JSON),
+        Some(Uuid::NAME) => Ok(Type::UUID),
 
         _ => into_pg_type(arrow_type),
     }
@@ -442,34 +518,45 @@ mod tests {
         assert_eq!(field_into_pg_type(&field).unwrap(), Type::INT4);
     }
 
+    #[test]
+    fn json_extension_maps_to_json() {
+        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let field =
+                Arc::new(Field::new("", data_type, true).with_extension_type(Json::default()));
+            assert_eq!(field_into_pg_type(&field).unwrap(), Type::JSON);
+        }
+    }
+
+    #[test]
+    fn uuid_extension_maps_to_uuid() {
+        let field =
+            Arc::new(Field::new("", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid));
+        assert_eq!(field_into_pg_type(&field).unwrap(), Type::UUID);
+    }
+
     #[cfg(feature = "pgvector")]
     mod vector {
         use super::*;
 
-        fn vector_field() -> Arc<Field> {
-            use std::collections::HashMap;
-            Arc::new(
-                Field::new(
-                    "embedding",
-                    DataType::FixedSizeList(
-                        Arc::new(Field::new_list_field(DataType::Float32, true)),
-                        3,
-                    ),
-                    true,
-                )
-                .with_metadata(HashMap::from([(
-                    PG_VECTOR_KEY.to_string(),
-                    "vector".to_string(),
-                )])),
-            )
+        fn vector_field(kind: PgVectorKind) -> Arc<Field> {
+            Arc::new(kind.arrow_field(Some(3)))
         }
 
         #[test]
         fn pg_vector_field_maps_to_custom_vector_type() {
-            let ty = field_into_pg_type(&vector_field()).unwrap();
+            let ty = field_into_pg_type(&vector_field(PgVectorKind::Vector)).unwrap();
             assert_eq!(ty.name(), "vector");
             assert_eq!(ty.schema(), "public");
             assert_eq!(ty.oid(), PG_VECTOR_TYPE_OID);
+        }
+
+        #[test]
+        fn pg_halfvec_field_maps_to_custom_halfvec_type() {
+            let field = vector_field(PgVectorKind::HalfVec);
+            let ty = field_into_pg_type(&field).unwrap();
+            assert_eq!(ty.name(), "halfvec");
+            assert_eq!(ty.schema(), "public");
+            assert_eq!(ty.oid(), PG_HALFVEC_TYPE_OID);
         }
 
         #[test]
@@ -482,7 +569,7 @@ mod tests {
                 ),
                 true,
             ));
-            assert!(!is_pg_vector_field(&field));
+            assert_eq!(PgVectorKind::from_field(&field), None);
             assert_eq!(field_into_pg_type(&field).unwrap(), Type::FLOAT4_ARRAY);
         }
     }

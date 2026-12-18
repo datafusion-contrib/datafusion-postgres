@@ -1065,10 +1065,10 @@ impl PgCatalogStaticTables {
             )?,
         };
 
-        // pgvector support: expose the `vector` type (OID 16385) in `pg_type`
-        // so clients that resolve unknown result types (tokio-postgres, JDBC,
-        // ...) find it, and tag the internal `"char"` column for correct wire
-        // encoding.
+        // pgvector support: expose the pgvector types (`vector`, `halfvec`) in
+        // `pg_type` so clients that resolve unknown result types
+        // (tokio-postgres, JDBC, ...) find them, and tag the internal `"char"`
+        // column for correct wire encoding.
         #[cfg(feature = "pgvector")]
         let tables = pgvector::with_pg_vector_support(tables)?;
 

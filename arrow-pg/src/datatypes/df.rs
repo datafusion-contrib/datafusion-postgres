@@ -2,13 +2,17 @@ use std::iter;
 use std::sync::Arc;
 
 use arrow_schema::IntervalUnit;
+use arrow_schema::extension::{Json, Uuid};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ParamValues;
+use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::prelude::*;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, stream};
+#[cfg(feature = "pgvector")]
+use half::f16;
 use pg_interval::Interval;
 use pgwire::api::Type;
 use pgwire::api::portal::{Format, Portal};
@@ -18,6 +22,9 @@ use pgwire::messages::data::DataRow;
 use pgwire::types::format::FormatOptions;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+
+#[cfg(feature = "pgvector")]
+use super::PgVectorKind;
 
 use super::{arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type};
 
@@ -310,49 +317,156 @@ impl<'a> pgwire::types::FromSqlText<'a> for OidParam {
     }
 }
 
-/// Decode a pgvector `vector` parameter value sent by a client over the wire.
+/// A Postgres `json` or `jsonb` parameter decoded as its JSON text.
+#[derive(Debug)]
+struct JsonParam(String);
+
+impl<'a> postgres_types::FromSql<'a> for JsonParam {
+    #[inline]
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        // The binary `jsonb` format is the JSON text prefixed by a version byte,
+        // and `1` is the only version Postgres defines.
+        let text = if *ty == Type::JSONB {
+            let Some((1, text)) = raw.split_first() else {
+                return Err("unsupported jsonb binary format version".into());
+            };
+            text
+        } else {
+            raw
+        };
+        Ok(JsonParam(std::str::from_utf8(text)?.to_owned()))
+    }
+
+    #[inline]
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::JSON | Type::JSONB)
+    }
+}
+
+impl<'a> pgwire::types::FromSqlText<'a> for JsonParam {
+    #[inline]
+    fn from_sql_text(
+        _ty: &Type,
+        input: &'a [u8],
+        _format_options: &FormatOptions,
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(JsonParam(std::str::from_utf8(input)?.to_owned()))
+    }
+}
+
+// TODO: remove when https://github.com/sunng87/pgwire/pull/510 is released
+/// A Postgres `uuid` parameter.
+#[derive(Debug)]
+struct UuidParam(uuid::Uuid);
+
+impl<'a> postgres_types::FromSql<'a> for UuidParam {
+    #[inline]
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        uuid::Uuid::from_sql(ty, raw).map(UuidParam)
+    }
+
+    #[inline]
+    fn accepts(ty: &Type) -> bool {
+        <uuid::Uuid as postgres_types::FromSql>::accepts(ty)
+    }
+}
+
+impl<'a> pgwire::types::FromSqlText<'a> for UuidParam {
+    #[inline]
+    fn from_sql_text(
+        _ty: &Type,
+        input: &'a [u8],
+        _format_options: &FormatOptions,
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(UuidParam(uuid::Uuid::try_parse_ascii(input)?))
+    }
+}
+
+/// Decode a pgvector parameter value sent by a client over the wire. A
+/// `halfvec` value holds its elements widened from half precision.
 #[cfg(feature = "pgvector")]
 #[derive(Debug)]
 struct VectorParam(Vec<f32>);
 
 #[cfg(feature = "pgvector")]
 impl VectorParam {
+    fn kind(ty: &Type) -> Result<PgVectorKind, Box<dyn std::error::Error + Send + Sync>> {
+        PgVectorKind::from_oid(ty.oid())
+            .ok_or_else(|| format!("{} is not a pgvector type", ty.name()).into())
+    }
+
     /// The pgvector binary layout is a big-endian `u16` dimension, an unused
-    /// `u16` that must be 0, then that many big-endian IEEE float32 elements.
-    fn from_binary(raw: &[u8]) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        if raw.len() < 4 {
-            return Err("vector parameter binary payload too short".into());
-        }
-        let dim = u16::from_be_bytes([raw[0], raw[1]]) as usize;
-        let unused = u16::from_be_bytes([raw[2], raw[3]]);
+    /// `u16` that must be 0, then that many big-endian IEEE elements at the
+    /// precision of `kind`.
+    fn from_binary(
+        kind: PgVectorKind,
+        raw: &[u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let name = kind.name();
+        let Some((header, elements)) = raw.split_first_chunk::<4>() else {
+            return Err(format!("{name} parameter binary payload too short").into());
+        };
+        let dim = u16::from_be_bytes([header[0], header[1]]) as usize;
+        let unused = u16::from_be_bytes([header[2], header[3]]);
         if unused != 0 {
-            return Err("vector parameter binary payload has a non-zero unused word".into());
+            return Err(
+                format!("{name} parameter binary payload has a non-zero unused word").into(),
+            );
         }
         if dim == 0 {
-            return Err("vector parameter dimension must be positive".into());
+            return Err(format!("{name} parameter dimension must be positive").into());
         }
-        if raw.len() != 4 + dim * 4 {
-            return Err("vector parameter binary payload has wrong length".into());
+        let element_size = kind.element_type().primitive_width().unwrap_or_default();
+        if elements.len() != dim * element_size {
+            return Err(format!("{name} parameter binary payload has wrong length").into());
         }
-        let mut values = Vec::with_capacity(dim);
-        for i in 0..dim {
-            let off = 4 + i * 4;
-            values.push(f32::from_be_bytes([
-                raw[off],
-                raw[off + 1],
-                raw[off + 2],
-                raw[off + 3],
-            ]));
-        }
+        let values = match kind {
+            PgVectorKind::Vector => elements
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|e| f32::from_be_bytes(*e))
+                .collect(),
+            PgVectorKind::HalfVec => elements
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|e| f16::from_be_bytes(*e).to_f32())
+                .collect(),
+        };
         Ok(VectorParam(values))
     }
 
-    /// The pgvector text form is `[1,2,3]`.
-    fn from_text(raw: &[u8]) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    /// The pgvector text form is `[1,2,3]`. Like pgvector's `halfvec_in`, a
+    /// `halfvec` element is rounded to half precision, and rejected if it
+    /// overflows it.
+    fn from_text(
+        kind: PgVectorKind,
+        raw: &[u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let text = std::str::from_utf8(raw)?;
-        parse_vector_text(text)
-            .map(VectorParam)
-            .ok_or_else(|| "invalid pgvector text parameter (expected e.g. [1,2,3])".into())
+        let Some(mut values) = parse_vector_text(text) else {
+            return Err(format!(
+                "invalid {} text parameter (expected e.g. [1,2,3])",
+                kind.name()
+            )
+            .into());
+        };
+        if kind == PgVectorKind::HalfVec {
+            for v in &mut values {
+                *v = f16::from_f32(*v).to_f32();
+                if !v.is_finite() {
+                    return Err("halfvec parameter element out of range".into());
+                }
+            }
+        }
+        Ok(VectorParam(values))
     }
 }
 
@@ -385,89 +499,78 @@ pub fn parse_vector_text(text: &str) -> Option<Vec<f32>> {
 #[cfg(feature = "pgvector")]
 impl<'a> postgres_types::FromSql<'a> for VectorParam {
     fn from_sql(
-        _ty: &Type,
+        ty: &Type,
         raw: &'a [u8],
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        VectorParam::from_binary(raw)
+        VectorParam::from_binary(VectorParam::kind(ty)?, raw)
     }
 
     fn accepts(ty: &Type) -> bool {
-        ty.oid() == crate::datatypes::PG_VECTOR_TYPE_OID
+        PgVectorKind::from_oid(ty.oid()).is_some()
     }
 }
 
 #[cfg(feature = "pgvector")]
 impl<'a> pgwire::types::FromSqlText<'a> for VectorParam {
     fn from_sql_text(
-        _ty: &Type,
+        ty: &Type,
         input: &'a [u8],
         _format_options: &FormatOptions,
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        VectorParam::from_text(input)
+        VectorParam::from_text(VectorParam::kind(ty)?, input)
     }
 }
 
-/// Turn a decoded vector parameter into the DataFusion scalar expected by the
-/// `vector(n)` column it is bound to.
+/// Turn a decoded `kind` parameter into the DataFusion scalar expected by the
+/// `vector(n)`/`halfvec(n)` column it is bound to.
 #[cfg(feature = "pgvector")]
 fn vector_param_to_scalar(
+    kind: PgVectorKind,
     value: Option<VectorParam>,
     inferred: Option<&DataType>,
 ) -> PgWireResult<ScalarValue> {
-    use datafusion::arrow::array::FixedSizeListArray;
-    use datafusion::arrow::buffer::NullBuffer;
+    use datafusion::arrow::array::{FixedSizeListArray, Float32Array};
+    use datafusion::arrow::compute::cast;
     use datafusion::arrow::datatypes::Field as ArrowField;
+    use datafusion::common::utils::SingleRowListArrayBuilder;
 
     let (dim, inner) = match inferred {
-        Some(DataType::FixedSizeList(field, n)) => (*n as usize, Arc::new(field.as_ref().clone())),
-        Some(DataType::List(field)) => (0, Arc::new(field.as_ref().clone())),
+        Some(DataType::FixedSizeList(field, n)) => (*n as usize, field.clone()),
+        Some(DataType::List(field)) => (0, field.clone()),
         _ => (
             0,
-            Arc::new(ArrowField::new_list_field(DataType::Float32, true)),
+            Arc::new(ArrowField::new_list_field(kind.element_type(), true)),
         ),
     };
 
     let Some(VectorParam(values)) = value else {
         // SQL NULL vector: a single null FixedSizeList element.
-        let inner = ArrowField::new_list_field(DataType::Float32, true);
-        let values = datafusion::arrow::array::Float32Array::from(vec![0.0f32; dim]);
-        let array = FixedSizeListArray::try_new(
-            Arc::new(inner),
-            dim as i32,
-            Arc::new(values),
-            Some(NullBuffer::from(vec![false])),
-        )
-        .map_err(|e| invalid_parameter_error(e.to_string()))?;
+        let array = FixedSizeListArray::new_null(inner, dim as i32, 1);
         return Ok(ScalarValue::FixedSizeList(Arc::new(array)));
     };
+    let len = values.len();
+    // The column decides the element precision: a `vector` parameter may be
+    // bound to a `halfvec` column and conversely, as Postgres casts them.
+    let elements = cast(&Float32Array::from(values), inner.data_type())
+        .map_err(|e| invalid_parameter_error(e.to_string()))?;
 
     // Fixed-dimension vector column (`vector(n)`): honor the declared size.
     if dim > 0 {
-        if values.len() != dim {
+        if len != dim {
             return Err(invalid_parameter_error(format!(
-                "expected {dim} dimensions for vector parameter, got {}",
-                values.len()
+                "expected {dim} dimensions for {} parameter, got {len}",
+                kind.name(),
             )));
         }
-        let array = FixedSizeListArray::try_new(
-            Arc::new(inner.as_ref().clone()),
-            dim as i32,
-            Arc::new(datafusion::arrow::array::Float32Array::from(values)),
-            None,
-        )
-        .map_err(|e| invalid_parameter_error(e.to_string()))?;
+        let array = FixedSizeListArray::try_new(inner, dim as i32, elements, None)
+            .map_err(|e| invalid_parameter_error(e.to_string()))?;
         return Ok(ScalarValue::FixedSizeList(Arc::new(array)));
     }
 
-    // Bare `vector` (no declared dimension): a plain list of float32.
-    let scalars: Vec<ScalarValue> = values
-        .into_iter()
-        .map(|v| ScalarValue::Float32(Some(v)))
-        .collect();
-    Ok(ScalarValue::List(ScalarValue::new_list_nullable(
-        &scalars,
-        &DataType::Float32,
-    )))
+    // Bare `vector` (no declared dimension): a plain list.
+    Ok(SingleRowListArrayBuilder::new(elements)
+        .with_field(&inner)
+        .build_list_scalar())
 }
 
 /// Deserialize client provided parameter data.
@@ -537,7 +640,8 @@ where
 
     let param_len = portal.parameter_len();
     let mut deserialized_params = Vec::with_capacity(param_len);
-    for i in 0..param_len {
+    let mut params_metadata = vec![None; param_len];
+    for (i, param_metadata) in params_metadata.iter_mut().enumerate() {
         let inferenced_type = inferenced_types.get(i).and_then(|v| v.to_owned());
         let server_type = server_types.get(i).and_then(|t| *t);
         let pg_type = get_pg_type(
@@ -553,11 +657,11 @@ where
         // type to ScalarValue, with data coercion when server-inferred
         // types are available
 
-        // pgvector `vector` parameters (binary or text form).
+        // pgvector parameters (binary or text form).
         #[cfg(feature = "pgvector")]
-        if pg_type.oid() == crate::datatypes::PG_VECTOR_TYPE_OID {
+        if let Some(kind) = PgVectorKind::from_oid(pg_type.oid()) {
             let value: Option<VectorParam> = portal.parameter(i, &pg_type)?;
-            deserialized_params.push(vector_param_to_scalar(value, inferenced_type)?);
+            deserialized_params.push(vector_param_to_scalar(kind, value, inferenced_type)?);
             continue;
         }
 
@@ -610,6 +714,9 @@ where
                 match inferenced_type {
                     Some(DataType::LargeUtf8) => {
                         deserialized_params.push(ScalarValue::LargeUtf8(value));
+                    }
+                    Some(DataType::Utf8View) => {
+                        deserialized_params.push(ScalarValue::Utf8View(value));
                     }
                     _ => {
                         deserialized_params.push(ScalarValue::Utf8(value));
@@ -762,14 +869,36 @@ where
                 deserialized_params.push(scalar_value);
             }
             Type::UUID => {
-                let value = portal.parameter::<String>(i, &pg_type)?;
-                // Store UUID as string for now
-                deserialized_params.push(ScalarValue::Utf8(value));
+                let value = portal
+                    .parameter::<UuidParam>(i, &pg_type)?
+                    .map(|UuidParam(uuid)| uuid);
+                let as_text = || value.map(|uuid| uuid.to_string());
+                deserialized_params.push(match inferenced_type {
+                    Some(DataType::Utf8) => ScalarValue::Utf8(as_text()),
+                    Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(as_text()),
+                    Some(DataType::Utf8View) => ScalarValue::Utf8View(as_text()),
+                    _ => {
+                        *param_metadata = Some(
+                            (&Field::new("", DataType::FixedSizeBinary(16), true)
+                                .with_extension_type(Uuid))
+                                .into(),
+                        );
+                        ScalarValue::FixedSizeBinary(16, value.map(|uuid| uuid.into_bytes().into()))
+                    }
+                });
             }
             Type::JSON | Type::JSONB => {
-                let value = portal.parameter::<String>(i, &pg_type)?;
-                // Store JSON as string for now
-                deserialized_params.push(ScalarValue::Utf8(value));
+                let value = portal.parameter::<JsonParam>(i, &pg_type)?;
+                let value = value.map(|JsonParam(text)| text);
+                deserialized_params.push(match inferenced_type {
+                    Some(DataType::LargeUtf8) => ScalarValue::LargeUtf8(value),
+                    Some(DataType::Utf8View) => ScalarValue::Utf8View(value),
+                    _ => ScalarValue::Utf8(value),
+                });
+                *param_metadata = Some(
+                    (&Field::new("", DataType::Utf8, true).with_extension_type(Json::default()))
+                        .into(),
+                );
             }
             Type::INTERVAL => {
                 let value = portal.parameter::<Interval>(i, &pg_type)?;
@@ -1137,7 +1266,11 @@ where
     }
 
     Ok(ParamValues::List(
-        deserialized_params.into_iter().map(|p| p.into()).collect(),
+        deserialized_params
+            .into_iter()
+            .zip(params_metadata)
+            .map(|(value, metadata)| ScalarAndMetadata::new(value, metadata))
+            .collect(),
     ))
 }
 
@@ -1145,18 +1278,22 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use arrow::datatypes::DataType;
+    use arrow::datatypes::{DataType, Field};
+    use arrow_schema::extension::{ExtensionType, Json, Uuid};
     use bytes::{Bytes, BytesMut};
     use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone};
     use datafusion::{
         arrow::datatypes::{IntervalUnit, TimeUnit},
-        common::ParamValues,
+        common::{ParamValues, metadata::ScalarAndMetadata},
         scalar::ScalarValue,
     };
     use pg_interval::Interval;
     use pgwire::{
         api::{portal::Portal, stmt::StoredStatement},
-        messages::{data::FORMAT_CODE_BINARY, extendedquery::Bind},
+        messages::{
+            data::{FORMAT_CODE_BINARY, FORMAT_CODE_TEXT},
+            extendedquery::Bind,
+        },
     };
     use postgres_types::{ToSql, Type};
     use rust_decimal::Decimal;
@@ -1169,23 +1306,19 @@ mod tests {
         buf.freeze()
     }
 
-    fn make_portal<T: ToSql + Sync>(value: &T, pg_type: Type) -> Portal<&'static str> {
-        let data = encode_param(value, &pg_type);
-        let bind = Bind::new(
-            None,
-            None,
-            vec![FORMAT_CODE_BINARY],
-            vec![Some(data)],
-            vec![],
-        );
+    fn make_raw_portal(data: Option<Bytes>, format: i16, pg_type: Type) -> Portal<&'static str> {
+        let bind = Bind::new(None, None, vec![format], vec![data], vec![]);
         let stmt = StoredStatement::new("id".into(), "s", vec![Some(pg_type)]);
         Portal::try_new(&bind, Arc::new(stmt)).unwrap()
     }
 
+    fn make_portal<T: ToSql + Sync>(value: &T, pg_type: Type) -> Portal<&'static str> {
+        let data = encode_param(value, &pg_type);
+        make_raw_portal(Some(data), FORMAT_CODE_BINARY, pg_type)
+    }
+
     fn make_null_portal(pg_type: Type) -> Portal<&'static str> {
-        let bind = Bind::new(None, None, vec![FORMAT_CODE_BINARY], vec![None], vec![]);
-        let stmt = StoredStatement::new("id".into(), "s", vec![Some(pg_type)]);
-        Portal::try_new(&bind, Arc::new(stmt)).unwrap()
+        make_raw_portal(None, FORMAT_CODE_BINARY, pg_type)
     }
 
     fn get_scalar(result: ParamValues) -> ScalarValue {
@@ -1377,19 +1510,19 @@ mod tests {
 
     #[test]
     fn test_float4_direct() {
-        let portal = make_portal(&3.14f32, Type::FLOAT4);
+        let portal = make_portal(&2.5f32, Type::FLOAT4);
         assert_eq!(
             get_result(&portal, None),
-            ScalarValue::Float32(Some(3.14f32))
+            ScalarValue::Float32(Some(2.5f32))
         );
     }
 
     #[test]
     fn test_float4_coerce_to_float64() {
-        let portal = make_portal(&3.14f32, Type::FLOAT4);
+        let portal = make_portal(&2.5f32, Type::FLOAT4);
         assert_eq!(
             get_result(&portal, Some(&DataType::Float64)),
-            ScalarValue::Float64(Some(3.14f32 as f64))
+            ScalarValue::Float64(Some(2.5f32 as f64))
         );
     }
 
@@ -1406,16 +1539,16 @@ mod tests {
 
     #[test]
     fn test_float8_direct() {
-        let portal = make_portal(&3.14f64, Type::FLOAT8);
-        assert_eq!(get_result(&portal, None), ScalarValue::Float64(Some(3.14)));
+        let portal = make_portal(&2.5f64, Type::FLOAT8);
+        assert_eq!(get_result(&portal, None), ScalarValue::Float64(Some(2.5)));
     }
 
     #[test]
     fn test_float8_coerce_to_float32() {
-        let portal = make_portal(&3.14f64, Type::FLOAT8);
+        let portal = make_portal(&2.5f64, Type::FLOAT8);
         assert_eq!(
             get_result(&portal, Some(&DataType::Float32)),
-            ScalarValue::Float32(Some(3.14f64 as f32))
+            ScalarValue::Float32(Some(2.5f64 as f32))
         );
     }
 
@@ -1430,7 +1563,7 @@ mod tests {
 
     #[test]
     fn test_float8_coerce_fractional_to_int_error() {
-        let portal = make_portal(&3.14f64, Type::FLOAT8);
+        let portal = make_portal(&2.5f64, Type::FLOAT8);
         assert!(deserialize_parameters(&portal, &[Some(&DataType::Int64)]).is_err());
     }
 
@@ -1471,10 +1604,10 @@ mod tests {
 
     #[test]
     fn test_numeric_coerce_to_float64() {
-        let portal = make_portal(&Decimal::new(314, 2), Type::NUMERIC);
+        let portal = make_portal(&Decimal::new(25, 1), Type::NUMERIC);
         assert_eq!(
             get_result(&portal, Some(&DataType::Float64)),
-            ScalarValue::Float64(Some(3.14))
+            ScalarValue::Float64(Some(2.5))
         );
     }
 
@@ -1745,14 +1878,112 @@ mod tests {
         );
     }
 
-    // -- UUID, JSON --
-    // These types don't have FromSql<String> support in pgwire, so they
-    // fall through to the `_` wildcard branch which calls
-    // `portal.parameter::<String>()`. Testing them requires a postgres
-    // round-trip, so we skip unit tests for these.
+    // -- Extension types (JSON, UUID) --
+
+    fn get_extension_result<E: ExtensionType>(
+        portal: &Portal<&'static str>,
+        inferred: Option<&DataType>,
+    ) -> ScalarAndMetadata {
+        let ParamValues::List(list) = deserialize_parameters(portal, &[inferred]).unwrap() else {
+            panic!("expected list");
+        };
+        let [param] = list.try_into().unwrap();
+        let field = param.metadata.as_ref().unwrap().add_to_field(Field::new(
+            "p",
+            param.value.data_type(),
+            true,
+        ));
+        assert!(field.try_extension_type::<E>().is_ok());
+        param
+    }
+
+    #[test]
+    fn test_json_binary() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(br#"{"a":1}"#)),
+            FORMAT_CODE_BINARY,
+            Type::JSON,
+        );
+        assert_eq!(
+            get_extension_result::<Json>(&portal, None).value,
+            ScalarValue::Utf8(Some(r#"{"a":1}"#.to_string()))
+        );
+    }
+
+    #[test]
+    fn test_jsonb_binary() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"\x01[1, 2]")),
+            FORMAT_CODE_BINARY,
+            Type::JSONB,
+        );
+        assert_eq!(
+            get_extension_result::<Json>(&portal, Some(&DataType::LargeUtf8)).value,
+            ScalarValue::LargeUtf8(Some("[1, 2]".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_jsonb_binary_bad_version() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"\x02[1, 2]")),
+            FORMAT_CODE_BINARY,
+            Type::JSONB,
+        );
+        assert!(deserialize_parameters(&portal, &[None]).is_err());
+    }
+
+    #[test]
+    fn test_jsonb_text() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"null")),
+            FORMAT_CODE_TEXT,
+            Type::JSONB,
+        );
+        assert_eq!(
+            get_extension_result::<Json>(&portal, Some(&DataType::Utf8View)).value,
+            ScalarValue::Utf8View(Some("null".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_json_null() {
+        let portal = make_null_portal(Type::JSON);
+        assert_eq!(
+            get_extension_result::<Json>(&portal, None).value,
+            ScalarValue::Utf8(None)
+        );
+    }
+
+    // -- UUID --
+
+    const UUID: uuid::Uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+
+    #[test]
+    fn test_uuid_binary() {
+        let portal = make_portal(&UUID, Type::UUID);
+        assert_eq!(
+            get_extension_result::<Uuid>(&portal, None).value,
+            ScalarValue::FixedSizeBinary(16, Some(UUID.as_bytes().to_vec()))
+        );
+    }
+
+    #[test]
+    fn test_uuid_text_inferred_utf8() {
+        let portal = make_raw_portal(
+            Some(Bytes::from_static(b"67E55044-10B1-426F-9247-BB680E5FE0C8")),
+            FORMAT_CODE_TEXT,
+            Type::UUID,
+        );
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Utf8)),
+            ScalarValue::Utf8(Some(UUID.to_string()))
+        );
+    }
 
     // -- Advanced types (MONEY, INET, MACADDR) --
-    // Same as above: pgwire's FromSql<String> doesn't accept MONEY/INET/MACADDR.
+    // pgwire's FromSql<String> doesn't accept MONEY/INET/MACADDR. Testing them
+    // requires a postgres round-trip, so we skip unit tests for these.
 
     // -- Null parameters --
 
@@ -1786,5 +2017,68 @@ mod tests {
             get_result(&portal, None),
             ScalarValue::Utf8(Some("hello".to_string()))
         );
+    }
+
+    #[cfg(feature = "pgvector")]
+    mod vector {
+        use datafusion::arrow::array::{FixedSizeListArray, Float16Array};
+        use datafusion::arrow::datatypes::Field;
+        use half::f16;
+        use pgwire::messages::data::FORMAT_CODE_TEXT;
+
+        use super::*;
+        use crate::datatypes::PgVectorKind;
+
+        fn halfvec_portal(data: &'static [u8], format: i16) -> Portal<&'static str> {
+            make_raw_portal(
+                Some(Bytes::from_static(data)),
+                format,
+                PgVectorKind::HalfVec.pg_type(),
+            )
+        }
+
+        /// `[1, 0.1, -2]` at half precision.
+        fn halfvec_elements() -> Float16Array {
+            Float16Array::from_iter_values([1.0, 0.1, -2.0].map(f16::from_f32))
+        }
+
+        #[test]
+        fn test_halfvec_binary_fixed_size() {
+            let portal = halfvec_portal(
+                &[0, 3, 0, 0, 0x3c, 0x00, 0x2e, 0x66, 0xc0, 0x00],
+                FORMAT_CODE_BINARY,
+            );
+            let element = Arc::new(Field::new_list_field(DataType::Float16, true));
+            let expected =
+                FixedSizeListArray::try_new(element.clone(), 3, Arc::new(halfvec_elements()), None)
+                    .unwrap();
+            assert_eq!(
+                get_result(&portal, Some(&DataType::FixedSizeList(element, 3))),
+                ScalarValue::FixedSizeList(Arc::new(expected))
+            );
+        }
+
+        #[test]
+        fn test_halfvec_text_rounds_to_half_precision() {
+            let portal = halfvec_portal(b"[1,0.1,-2]", FORMAT_CODE_TEXT);
+            let expected: Vec<ScalarValue> = halfvec_elements()
+                .values()
+                .iter()
+                .map(|v| ScalarValue::Float16(Some(*v)))
+                .collect();
+            assert_eq!(
+                get_result(&portal, None),
+                ScalarValue::List(ScalarValue::new_list_nullable(
+                    &expected,
+                    &DataType::Float16
+                ))
+            );
+        }
+
+        #[test]
+        fn test_halfvec_text_out_of_range() {
+            let portal = halfvec_portal(b"[70000]", FORMAT_CODE_TEXT);
+            assert!(deserialize_parameters(&portal, &[None]).is_err());
+        }
     }
 }

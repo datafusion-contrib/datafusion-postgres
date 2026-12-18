@@ -1,8 +1,9 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-#[cfg(feature = "pgvector")]
 use bytes::BytesMut;
+#[cfg(feature = "pgvector")]
+use half::f16;
 
 #[cfg(not(feature = "datafusion"))]
 use arrow::{array::*, datatypes::*};
@@ -11,6 +12,7 @@ use chrono::{NaiveDate, NaiveDateTime};
 #[cfg(feature = "datafusion")]
 use datafusion::arrow::{array::*, datatypes::*};
 use pg_interval::Interval as PgInterval;
+use pgwire::api::Type;
 use pgwire::api::results::{CopyEncoder, DataRowEncoder, FieldFormat, FieldInfo};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::CopyData;
@@ -20,6 +22,8 @@ use postgres_types::ToSql;
 use rust_decimal::Decimal;
 use timezone::Tz;
 
+#[cfg(feature = "pgvector")]
+use crate::datatypes::PgVectorKind;
 use crate::error::ToSqlError;
 #[cfg(feature = "postgis")]
 use crate::geo_encoder::encode_geo;
@@ -153,6 +157,15 @@ fn get_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
     })
 }
 
+fn get_fixed_size_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
+    (!arr.is_null(idx)).then(|| {
+        arr.as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap()
+            .value(idx)
+    })
+}
+
 fn get_large_binary_value(arr: &Arc<dyn Array>, idx: usize) -> Option<&[u8]> {
     (!arr.is_null(idx)).then(|| {
         arr.as_any()
@@ -211,36 +224,111 @@ fn encode_pg_char<T: Encoder>(
     }
 }
 
-/// A pgvector `vector` value that pgwire serializes in the format the client
-/// requested: binary (pgvector layout, big-endian `int16` dimension followed by
-/// big-endian IEEE float32s) or text (`[1,2,3]`).
+// TODO: remove when https://github.com/sunng87/pgwire/pull/510 is released
+/// A Postgres `uuid` value: its 16 bytes in binary format, and its hyphenated
+/// hexadecimal form in text format.
+#[derive(Debug)]
+struct PgUuid(uuid::Uuid);
+
+impl ToSql for PgUuid {
+    #[inline]
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<postgres_types::IsNull, ToSqlError> {
+        self.0.to_sql(ty, out)
+    }
+
+    #[inline]
+    fn accepts(ty: &Type) -> bool {
+        <uuid::Uuid as ToSql>::accepts(ty)
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
+impl ToSqlText for PgUuid {
+    #[inline]
+    fn to_sql_text(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+        _format_options: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, ToSqlError> {
+        use std::fmt::Write as _;
+        write!(out, "{}", self.0)?;
+        Ok(postgres_types::IsNull::No)
+    }
+}
+
+/// The elements of one pgvector row, borrowed from the Arrow values buffer.
 #[cfg(feature = "pgvector")]
 #[derive(Debug)]
-struct PgVectorValue(Vec<f32>);
+enum PgVectorElements<'a> {
+    Float32(&'a [f32]),
+    Float16(&'a [f16]),
+}
+
+/// A pgvector value that pgwire serializes in the format the client requested:
+/// binary (pgvector layout, big-endian `int16` dimension, an unused `int16`,
+/// then the big-endian IEEE elements at the precision of `kind`) or text
+/// (`[1,2,3]`).
+#[cfg(feature = "pgvector")]
+#[derive(Debug)]
+struct PgVectorValue<'a> {
+    kind: PgVectorKind,
+    elements: PgVectorElements<'a>,
+}
 
 #[cfg(feature = "pgvector")]
-impl postgres_types::ToSql for PgVectorValue {
+impl PgVectorValue<'_> {
+    fn len(&self) -> usize {
+        match self.elements {
+            PgVectorElements::Float32(v) => v.len(),
+            PgVectorElements::Float16(v) => v.len(),
+        }
+    }
+
+    /// Element `i` as the client sees it: a `halfvec` element has the half
+    /// precision pgvector stores it with.
+    fn element(&self, i: usize) -> f32 {
+        match (self.kind, &self.elements) {
+            (_, PgVectorElements::Float16(v)) => v[i].to_f32(),
+            (PgVectorKind::Vector, PgVectorElements::Float32(v)) => v[i],
+            (PgVectorKind::HalfVec, PgVectorElements::Float32(v)) => f16::from_f32(v[i]).to_f32(),
+        }
+    }
+}
+
+#[cfg(feature = "pgvector")]
+impl postgres_types::ToSql for PgVectorValue<'_> {
     fn to_sql(
         &self,
         ty: &postgres_types::Type,
         out: &mut BytesMut,
     ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
         use bytes::BufMut as _;
-        if !PgVectorValue::accepts(ty) {
-            return Err("vector value bound to a non-vector result type".into());
+        if PgVectorKind::from_oid(ty.oid()) != Some(self.kind) {
+            return Err(format!(
+                "{} value bound to a {} result type",
+                self.kind.name(),
+                ty.name()
+            )
+            .into());
         }
-        // pgvector binary layout: big-endian u16 dimension, an unused u16 that
-        // must be 0, then big-endian IEEE float32 elements.
-        out.put_u16(self.0.len() as u16);
+        out.put_u16(self.len() as u16);
         out.put_u16(0);
-        for v in &self.0 {
-            out.put_f32(*v);
+        match (self.kind, &self.elements) {
+            (PgVectorKind::Vector, _) => (0..self.len()).for_each(|i| out.put_f32(self.element(i))),
+            (PgVectorKind::HalfVec, PgVectorElements::Float16(v)) => {
+                v.iter().for_each(|e| out.put_u16(e.to_bits()))
+            }
+            (PgVectorKind::HalfVec, PgVectorElements::Float32(v)) => v
+                .iter()
+                .for_each(|e| out.put_u16(f16::from_f32(*e).to_bits())),
         }
         Ok(postgres_types::IsNull::No)
     }
 
     fn accepts(ty: &postgres_types::Type) -> bool {
-        ty.oid() == crate::datatypes::PG_VECTOR_TYPE_OID
+        PgVectorKind::from_oid(ty.oid()).is_some()
     }
 
     fn to_sql_checked(
@@ -253,7 +341,7 @@ impl postgres_types::ToSql for PgVectorValue {
 }
 
 #[cfg(feature = "pgvector")]
-impl pgwire::types::ToSqlText for PgVectorValue {
+impl pgwire::types::ToSqlText for PgVectorValue<'_> {
     fn to_sql_text(
         &self,
         _ty: &postgres_types::Type,
@@ -261,21 +349,24 @@ impl pgwire::types::ToSqlText for PgVectorValue {
         _format_options: &pgwire::types::format::FormatOptions,
     ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
         use bytes::BufMut as _;
+        use std::fmt::Write as _;
         // Element formatting uses Rust's shortest round-trip `Display` for
-        // `f32` (`1.0` -> `1`), matching pgvector's `vector_out`.
-        let inner = self
-            .0
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        out.put_slice(format!("[{inner}]").as_bytes());
+        // `f32` (`1.0` -> `1`), matching pgvector's `vector_out`. `halfvec_out`
+        // also prints its elements as `float4`, after widening them.
+        out.put_u8(b'[');
+        for i in 0..self.len() {
+            if i > 0 {
+                out.put_u8(b',');
+            }
+            write!(out, "{}", self.element(i))?;
+        }
+        out.put_u8(b']');
         Ok(postgres_types::IsNull::No)
     }
 }
 
-/// Encode a pgvector `vector` column (an Arrow `List`/`FixedSizeList` of
-/// `Float32` tagged with the `pg.vector` field metadata) for a single row.
+/// Encode a pgvector column (an Arrow `List`/`FixedSizeList` of `Float32` or
+/// `Float16`) as the pgvector type `kind` for a single row.
 ///
 /// pgwire picks the encoding from the result `FieldInfo` format: text produces
 /// `[1,2,3]` (as psql shows), binary produces the pgvector wire layout that
@@ -285,55 +376,52 @@ fn encode_pg_vector<T: Encoder>(
     encoder: &mut T,
     arr: &Arc<dyn Array>,
     idx: usize,
+    kind: PgVectorKind,
     pg_field: &FieldInfo,
 ) -> PgWireResult<()> {
     if arr.is_null(idx) {
         return encoder.encode_field(&None::<PgVectorValue>, pg_field);
     }
 
-    fn row_values(arr: &Arc<dyn Array>, idx: usize) -> PgWireResult<Vec<f32>> {
-        let values = match arr.data_type() {
-            DataType::FixedSizeList(_, _) => {
-                let list = arr.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
-                let values = list
-                    .values()
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .ok_or_else(|| {
-                        PgWireError::ApiError(ToSqlError::from(
-                            "vector FixedSizeList values must be Float32",
-                        ))
-                    })?;
-                let size = list.value_length() as usize;
-                // Respect the array's own offset: a sliced FixedSizeListArray
-                // (offset > 0, e.g. a batch sliced by LIMIT) starts its rows
-                // further into the flattened values.
-                let start = list.value_offset_at(idx);
-                (0..size).map(|i| values.value(start + i)).collect()
-            }
-            DataType::List(_) => {
-                let list = arr.as_any().downcast_ref::<ListArray>().unwrap();
-                let value = list.value(idx);
-                let values = value
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .ok_or_else(|| {
-                        PgWireError::ApiError(ToSqlError::from(
-                            "vector List values must be Float32",
-                        ))
-                    })?;
-                values.values().to_vec()
-            }
-            other => {
-                return Err(PgWireError::ApiError(ToSqlError::from(format!(
-                    "vector column has unsupported arrow type {other}"
-                ))));
-            }
-        };
-        Ok(values)
-    }
+    // The row is a range of the flattened values, read in place: slicing the
+    // list into a per-row array would allocate for every cell.
+    let (values, range) = match arr.data_type() {
+        DataType::FixedSizeList(_, _) => {
+            let list = arr.as_fixed_size_list();
+            let start = list.value_offset_at(idx);
+            (list.values(), start..start + list.value_length() as usize)
+        }
+        DataType::List(_) => {
+            let list = arr.as_list::<i32>();
+            let offsets = list.value_offsets();
+            (
+                list.values(),
+                offsets[idx] as usize..offsets[idx + 1] as usize,
+            )
+        }
+        other => {
+            return Err(PgWireError::ApiError(ToSqlError::from(format!(
+                "{} column has unsupported arrow type {other}",
+                kind.name()
+            ))));
+        }
+    };
+    let elements = match values.data_type() {
+        DataType::Float32 => {
+            PgVectorElements::Float32(&values.as_primitive::<Float32Type>().values()[range])
+        }
+        DataType::Float16 => {
+            PgVectorElements::Float16(&values.as_primitive::<Float16Type>().values()[range])
+        }
+        other => {
+            return Err(PgWireError::ApiError(ToSqlError::from(format!(
+                "{} list values must be Float32 or Float16, not {other}",
+                kind.name()
+            ))));
+        }
+    };
 
-    encoder.encode_field(&Some(PgVectorValue(row_values(arr, idx)?)), pg_field)
+    encoder.encode_field(&Some(PgVectorValue { kind, elements }), pg_field)
 }
 
 fn get_date32_value(arr: &Arc<dyn Array>, idx: usize) -> Option<NaiveDate> {
@@ -460,17 +548,17 @@ pub fn encode_value<T: Encoder>(
         );
     }
 
-    // pgvector `vector` columns are tagged with the `pg.vector` field metadata.
-    // Route them through the vector encoder (text `[1,2,3]` / pgvector binary)
+    // pgvector columns are tagged with the `pg.vector` field metadata. Route
+    // them through the vector encoder (text `[1,2,3]` / pgvector binary)
     // before the generic list handling below, which would otherwise emit them
     // as a Postgres float4[] (`{1,2,3}`). The resolved FieldInfo wire type is
     // the authoritative signal: some optimizer rewrites drop the arrow field
     // metadata while keeping the logical vector type.
     #[cfg(feature = "pgvector")]
-    if crate::datatypes::is_pg_vector_field(arrow_field)
-        || pg_field.datatype().oid() == crate::datatypes::PG_VECTOR_TYPE_OID
+    if let Some(kind) = PgVectorKind::from_oid(pg_field.datatype().oid())
+        .or_else(|| PgVectorKind::from_field(arrow_field))
     {
-        return encode_pg_vector(encoder, arr, idx, pg_field);
+        return encode_pg_vector(encoder, arr, idx, kind, pg_field);
     }
 
     // Postgres internal `"char"` columns (pg.typtype, ...): wire type CHAR with
@@ -521,6 +609,17 @@ pub fn encode_value<T: Encoder>(
         DataType::Binary => encoder.encode_field(&get_binary_value(arr, idx), pg_field)?,
         DataType::LargeBinary => {
             encoder.encode_field(&get_large_binary_value(arr, idx), pg_field)?
+        }
+        DataType::FixedSizeBinary(_) if *pg_field.datatype() == Type::UUID => {
+            let value = get_fixed_size_binary_value(arr, idx)
+                .map(uuid::Uuid::from_slice)
+                .transpose()
+                .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                .map(PgUuid);
+            encoder.encode_field(&value, pg_field)?
+        }
+        DataType::FixedSizeBinary(_) => {
+            encoder.encode_field(&get_fixed_size_binary_value(arr, idx), pg_field)?
         }
         DataType::Date32 => encoder.encode_field(&get_date32_value(arr, idx), pg_field)?,
         DataType::Date64 => encoder.encode_field(&get_date64_value(arr, idx), pg_field)?,
@@ -767,6 +866,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encodes_fixed_size_binary() {
+        let uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+        let arr: Arc<dyn Array> =
+            Arc::new(FixedSizeBinaryArray::try_from_iter([uuid.as_bytes()].into_iter()).unwrap());
+        let arrow_field = Field::new("x", DataType::FixedSizeBinary(16), true);
+        let encode = |pg_type, format| {
+            let pg_field = FieldInfo::new("x".to_string(), None, None, pg_type, format);
+            let mut encoder = DataRowEncoder::new(Arc::new(vec![pg_field.clone()]));
+            encode_value(&mut encoder, &arr, 0, &arrow_field, &pg_field).unwrap();
+            // Skips the 4-byte length prefix of the single encoded column.
+            encoder.take_row().data[4..].to_vec()
+        };
+
+        assert_eq!(encode(Type::BYTEA, FieldFormat::Binary), uuid.as_bytes());
+        assert_eq!(encode(Type::UUID, FieldFormat::Binary), uuid.as_bytes());
+        assert_eq!(
+            encode(Type::UUID, FieldFormat::Text),
+            uuid.to_string().as_bytes()
+        );
+    }
+
+    #[test]
     fn encodes_dictionary_array() {
         #[derive(Default)]
         struct MockEncoder {
@@ -924,7 +1045,7 @@ mod tests {
         let array = Time32SecondArray::from_iter_values([3723_i32]);
         let array: Arc<dyn Array> = Arc::new(array);
         let value = get_time32_second_value(&array, 0);
-        assert_eq!(value, Some(NaiveTime::from_hms_opt(1, 2, 3)).unwrap());
+        assert_eq!(value, NaiveTime::from_hms_opt(1, 2, 3));
     }
 
     #[test]
@@ -932,10 +1053,7 @@ mod tests {
         let array = Time32MillisecondArray::from_iter_values([3723001_i32]);
         let array: Arc<dyn Array> = Arc::new(array);
         let value = get_time32_millisecond_value(&array, 0);
-        assert_eq!(
-            value,
-            Some(NaiveTime::from_hms_milli_opt(1, 2, 3, 1)).unwrap()
-        );
+        assert_eq!(value, NaiveTime::from_hms_milli_opt(1, 2, 3, 1));
     }
 
     #[test]
@@ -943,10 +1061,7 @@ mod tests {
         let array = Time64MicrosecondArray::from_iter_values([3723001001_i64]);
         let array: Arc<dyn Array> = Arc::new(array);
         let value = get_time64_microsecond_value(&array, 0);
-        assert_eq!(
-            value,
-            Some(NaiveTime::from_hms_micro_opt(1, 2, 3, 1001)).unwrap()
-        );
+        assert_eq!(value, NaiveTime::from_hms_micro_opt(1, 2, 3, 1001));
     }
 
     #[test]
@@ -954,10 +1069,7 @@ mod tests {
         let array = Time64NanosecondArray::from_iter_values([3723001001001_i64]);
         let array: Arc<dyn Array> = Arc::new(array);
         let value = get_time64_nanosecond_value(&array, 0);
-        assert_eq!(
-            value,
-            Some(NaiveTime::from_hms_nano_opt(1, 2, 3, 1001001)).unwrap()
-        );
+        assert_eq!(value, NaiveTime::from_hms_nano_opt(1, 2, 3, 1001001));
     }
 
     #[cfg(feature = "pgvector")]
@@ -1031,7 +1143,7 @@ mod tests {
                 "embedding".to_string(),
                 None,
                 None,
-                crate::datatypes::pg_vector_type(),
+                PgVectorKind::Vector.pg_type(),
                 FieldFormat::Text,
             );
 
@@ -1065,7 +1177,7 @@ mod tests {
                 "embedding".to_string(),
                 None,
                 None,
-                crate::datatypes::pg_vector_type(),
+                PgVectorKind::Vector.pg_type(),
                 FieldFormat::Text,
             );
 
@@ -1086,7 +1198,6 @@ mod tests {
             where
                 T: ToSql + ToSqlText + Sized,
             {
-                use postgres_types::ToSql as _;
                 let mut bytes = BytesMut::new();
                 value.to_sql(pg_field.datatype(), &mut bytes).unwrap();
                 self.encoded = bytes.to_vec();
@@ -1119,7 +1230,7 @@ mod tests {
                 "embedding".to_string(),
                 None,
                 None,
-                crate::datatypes::pg_vector_type(),
+                PgVectorKind::Vector.pg_type(),
                 FieldFormat::Binary,
             );
 
@@ -1135,6 +1246,59 @@ mod tests {
                     0x40, 0x40, 0x00, 0x00, // 3.0
                 ]
             );
+        }
+
+        #[test]
+        fn encodes_halfvec_list() {
+            let array: Arc<dyn Array> =
+                Arc::new(ListArray::from_iter_primitive::<Float16Type, _, _>([Some(
+                    [1.0, 0.1, -2.0].map(|v| Some(f16::from_f32(v))),
+                )]));
+            let arrow_field = Field::new("embedding", array.data_type().clone(), true)
+                .with_metadata(HashMap::from([(
+                    crate::datatypes::PG_VECTOR_KEY.to_string(),
+                    PgVectorKind::HalfVec.name().to_string(),
+                )]));
+            let pg_field = |format| {
+                FieldInfo::new(
+                    "embedding".to_string(),
+                    None,
+                    None,
+                    PgVectorKind::HalfVec.pg_type(),
+                    format,
+                )
+            };
+
+            let mut encoder = BinaryCapture::default();
+            encode_value(
+                &mut encoder,
+                &array,
+                0,
+                &arrow_field,
+                &pg_field(FieldFormat::Binary),
+            )
+            .unwrap();
+            assert_eq!(
+                encoder.encoded,
+                vec![
+                    0x00, 0x03, // dim = 3
+                    0x00, 0x00, // unused
+                    0x3c, 0x00, // 1.0
+                    0x2e, 0x66, // 0.1, rounded to 0.0999755859375
+                    0xc0, 0x00, // -2.0
+                ]
+            );
+
+            let mut encoder = TextCapture::default();
+            encode_value(
+                &mut encoder,
+                &array,
+                0,
+                &arrow_field,
+                &pg_field(FieldFormat::Text),
+            )
+            .unwrap();
+            assert_eq!(encoder.encoded, "[1,0.099975586,-2]");
         }
 
         #[test]
@@ -1157,7 +1321,7 @@ mod tests {
                 "embedding".to_string(),
                 None,
                 None,
-                crate::datatypes::pg_vector_type(),
+                PgVectorKind::Vector.pg_type(),
                 FieldFormat::Text,
             );
 

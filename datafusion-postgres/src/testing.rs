@@ -120,17 +120,6 @@ impl ClientPortalStore for MockClient {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_mock_client_captures_messages() {
-        let client = MockClient::new();
-        assert!(client.sent_messages().is_empty());
-    }
-}
-
 impl Sink<PgWireBackendMessage> for MockClient {
     type Error = std::io::Error;
 
@@ -206,4 +195,15 @@ pub async fn scalar_text(response: pgwire::api::results::Response) -> String {
     let row = rows.remove(0);
     assert_eq!(row.len(), 1, "expected exactly one column");
     row[0].clone().expect("expected a non-NULL value")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mock_client_captures_messages() {
+        let client = MockClient::new();
+        assert!(client.sent_messages().is_empty());
+    }
 }
