@@ -583,6 +583,7 @@ dependencies = [
  "geo-traits",
  "geoarrow",
  "geoarrow-schema 0.10.0",
+ "half",
  "pg_interval",
  "pgwire",
  "postgis",
@@ -4200,6 +4201,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3673cba5b9a124916096a423b806a9f29620972c6c97b08db5f2053e9428b481"
 dependencies = [
  "bytes",
+ "half",
  "postgres-types",
 ]
 

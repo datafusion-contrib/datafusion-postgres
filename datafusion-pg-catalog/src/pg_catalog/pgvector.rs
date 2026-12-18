@@ -1,17 +1,18 @@
 //! pgvector support for the `pg_catalog` schema.
 //!
 //! DataFusion-backed pgvector clients resolve unknown result-type OIDs through
-//! `pg_catalog.pg_type`. To make the pgvector `vector` type resolvable, this
-//! module injects a `vector` row into the static `pg_type` table and tags
-//! `pg_type.typtype` with the internal Postgres `"char"` wire type.
+//! `pg_catalog.pg_type`. To make the pgvector types (`vector`, `halfvec`)
+//! resolvable, this module injects a row for each of them into the static
+//! `pg_type` table and tags `pg_type.typtype` with the internal Postgres
+//! `"char"` wire type.
 //!
-//! The vector row intentionally lives in `pg_catalog` (namespace OID 11) so the
+//! The rows intentionally live in `pg_catalog` (namespace OID 11) so the
 //! `pg_type`/`pg_namespace` join performed by driver introspection resolves
 //! without depending on user-schema OIDs.
 
 use std::sync::Arc;
 
-use arrow_pg::datatypes::PG_VECTOR_TYPE_OID;
+use arrow_pg::datatypes::PgVectorKind;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
@@ -24,31 +25,33 @@ const PG_CATALOG_NAMESPACE_OID: i32 = 11;
 
 /// Return `tables` with the pgvector pieces needed for driver introspection:
 ///
-/// * a `vector` type row (OID 16385) in `pg_type`, and
+/// * a row per pgvector type ([`PgVectorKind`]) in `pg_type`, and
 /// * the internal `"char"` wire type on `pg_type.typtype`.
 pub(crate) fn with_pg_vector_support(
     mut tables: PgCatalogStaticTables,
 ) -> Result<PgCatalogStaticTables> {
     // 1. Tag pg_type.typtype as a Postgres internal `"char"` column so the wire
     //    layer encodes it correctly for clients decoding `typtype`.
-    let pg_type = Arc::new(with_field_metadata(
+    let mut pg_type = Arc::new(with_field_metadata(
         &tables.pg_type,
         "typtype",
         "pg.char",
         "char",
     )?);
 
-    // 2. Append the `vector` row to pg_type (all other columns get safe
+    // 2. Append a row per pgvector type to pg_type (all other columns get safe
     //    defaults; the introspection query only reads the ones we set).
-    let pg_type = Arc::new(append_row(&pg_type, |field, scalar| {
-        match field.name().as_str() {
-            "oid" => *scalar = ScalarValue::Int32(Some(PG_VECTOR_TYPE_OID as i32)),
-            "typname" => *scalar = ScalarValue::Utf8(Some("vector".to_string())),
-            "typtype" => *scalar = ScalarValue::Utf8(Some("b".to_string())),
-            "typnamespace" => *scalar = ScalarValue::Int32(Some(PG_CATALOG_NAMESPACE_OID)),
-            _ => {}
-        }
-    })?);
+    for kind in PgVectorKind::ALL {
+        pg_type = Arc::new(append_row(&pg_type, |field, scalar| {
+            match field.name().as_str() {
+                "oid" => *scalar = ScalarValue::Int32(Some(kind.oid() as i32)),
+                "typname" => *scalar = ScalarValue::Utf8(Some(kind.name().to_string())),
+                "typtype" => *scalar = ScalarValue::Utf8(Some("b".to_string())),
+                "typnamespace" => *scalar = ScalarValue::Int32(Some(PG_CATALOG_NAMESPACE_OID)),
+                _ => {}
+            }
+        })?);
+    }
 
     tables.pg_type = pg_type;
     Ok(tables)

@@ -26,8 +26,9 @@ postgres-types.workspace = true
 tokio = { version = "1.52", features = ["sync"] }
 
 [features]
-# pgvector compatibility: plan the pgvector `vector(n)` SQL type (as a
-# FixedSizeList/List of Float32) and expose the `vector` row in `pg_catalog`.
+# pgvector compatibility: plan the pgvector SQL types (`vector(n)` and
+# `halfvec(n)`, as a FixedSizeList/List of Float32/Float16) and expose their
+# rows in `pg_catalog`.
 # The distance operators (`<->` / `<#>` / `<=>`) and INSERT literal rewriting
 # are implemented in datafusion-postgres, not here.
 pgvector = ["arrow-pg/pgvector"]
