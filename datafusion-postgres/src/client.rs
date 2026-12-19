@@ -20,16 +20,18 @@ where
     C: ClientInfo + ?Sized,
 {
     let result = match get_statement_timeout(client) {
-        Some(duration) => tokio::time::timeout(duration, session_context.sql(query))
-            .await
-            .map_err(|_| {
-                PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-                    "ERROR".to_string(),
-                    "57014".to_string(), // query_canceled error code
-                    "canceling statement due to statement timeout".to_string(),
-                )))
-            })?,
-        None => session_context.sql(query).await,
+        Some(duration) => {
+            tokio::time::timeout(duration, crate::session::sql(session_context, query))
+                .await
+                .map_err(|_| {
+                    PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+                        "ERROR".to_string(),
+                        "57014".to_string(), // query_canceled error code
+                        "canceling statement due to statement timeout".to_string(),
+                    )))
+                })?
+        }
+        None => crate::session::sql(session_context, query).await,
     };
 
     result.map_err(|e| PgWireError::ApiError(Box::new(e)))
@@ -63,7 +65,7 @@ where
     }
 }
 
-/// Get statement timeout from client metadata
+/// Get the time zone from client metadata.
 pub fn get_timezone<C>(client: &C) -> Option<&str>
 where
     C: ClientInfo + ?Sized,
@@ -71,7 +73,7 @@ where
     client.metadata().get(METADATA_TIMEZONE).map(|s| s.as_str())
 }
 
-/// Set statement timeout in client metadata
+/// Set the time zone in client metadata.
 pub fn set_timezone<C>(client: &mut C, timezone: Option<&str>)
 where
     C: ClientInfo + ?Sized,

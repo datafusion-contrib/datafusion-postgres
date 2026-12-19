@@ -85,6 +85,13 @@ the sessions share.) Set up whatever must be visible to every connection
 (tables, functions, `pg_catalog`, ...) on the `SessionContext` *before* calling
 `serve`.
 
+`RESET ALL` restores the connection's initial settings without dropping SQL
+prepared statements or changing shared runtime limits. Prepared queries and
+shared views use the executing connection's time zone. If a time zone change
+would change a prepared result's wire type (`timestamp` versus `timestamptz`),
+the extended protocol returns `0A000`; prepare the query again to get the new
+result type.
+
 ### The CLI `datafusion-postgres-cli`
 
 Command-line tool to serve JSON/CSV/Arrow/Parquet/Avro files as

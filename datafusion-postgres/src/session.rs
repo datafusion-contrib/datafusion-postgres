@@ -10,9 +10,9 @@
 //! through one connection are visible to every other -- as tables are in
 //! Postgres. What Postgres scopes per session instead -- configuration (`SET`),
 //! registered functions and prepared statements (`PREPARE`/`EXECUTE`) -- is
-//! split off on first write and stays private to the connection. Each session
-//! also gets a session id of its own and starts without prepared statements,
-//! even when the template has some.
+//! private to the connection. Building a session clones the template's state
+//! and rebuilds its function registries. Each session gets its own session id
+//! and starts without prepared statements, even when the template has some.
 //!
 //! `datafusion.runtime.*` settings are the exception to "private": DataFusion
 //! applies them by swapping the session's runtime environment, so a connection
@@ -26,8 +26,12 @@
 
 use std::sync::Arc;
 
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::error::Result as DfResult;
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::prelude::SessionContext;
+use datafusion::logical_expr::{Expr, LogicalPlan, Statement};
+use datafusion::prelude::{DataFrame, SessionContext};
 use pgwire::api::ClientInfo;
 
 /// The entry stored in a connection's session extensions.
@@ -55,6 +59,79 @@ pub(crate) fn session_for(
         .get_or_insert_with(|| ConnectionSession(Arc::new(new_connection_session(template))))
         .0
         .clone()
+}
+
+/// DataFusion embeds configured UDF instances in logical plans. A view is
+/// inlined from its creator's plan, and a prepared plan can outlive a SET.
+/// Refresh those instances without re-parsing SQL or changing table bindings.
+/// Work bottom up: a new return type (e.g. now() after SET TIME ZONE) must
+/// propagate through aliases and projections before we describe the result.
+pub(crate) fn refresh_plan(plan: LogicalPlan, config: &ConfigOptions) -> DfResult<LogicalPlan> {
+    let mut changed = false;
+    plan.transform_up_with_subqueries(|plan| {
+        let result = plan.map_expressions(|expr| {
+            expr.transform_up(|mut expr| {
+                if let Expr::ScalarFunction(call) = &mut expr
+                    && let Some(updated) = call.func.inner().with_updated_config(config)
+                    && updated != *call.func
+                {
+                    call.func = Arc::new(updated);
+                    return Ok(Transformed::yes(expr));
+                }
+                Ok(Transformed::no(expr))
+            })
+        })?;
+        changed |= result.transformed;
+        if changed {
+            result.map_data(LogicalPlan::recompute_schema)
+        } else {
+            Ok(result)
+        }
+    })
+    .map(|result| result.data)
+}
+
+/// As in SessionContext::sql, but refresh inlined views before execution.
+pub(crate) async fn sql(ctx: &SessionContext, query: &str) -> DfResult<DataFrame> {
+    let plan = {
+        let state = ctx.state();
+        let plan = state.create_logical_plan(query).await?;
+        refresh_plan(plan, state.config_options())?
+    };
+    execute_plan(ctx, plan).await
+}
+
+pub(crate) async fn execute_plan(ctx: &SessionContext, plan: LogicalPlan) -> DfResult<DataFrame> {
+    if matches!(plan, LogicalPlan::Statement(Statement::Prepare(_))) {
+        // DataFusion optimizes PREPARE before storing it. Constant folding can
+        // erase even a configured function (e.g. from_unixtime(0)), leaving
+        // nothing to refresh. Defer optimization to EXECUTE. Commands on this
+        // connection are serialized; restore the option even on cancellation.
+        fn replace_passes(ctx: &SessionContext, passes: usize) -> usize {
+            let state = ctx.state_ref();
+            let mut state = state.write();
+            let options = state.config_mut().options_mut();
+            std::mem::replace(&mut options.optimizer.max_passes, passes)
+        }
+        struct RestorePasses<'a>(&'a SessionContext, usize);
+        impl Drop for RestorePasses<'_> {
+            fn drop(&mut self) {
+                replace_passes(self.0, self.1);
+            }
+        }
+        let _restore = RestorePasses(ctx, replace_passes(ctx, 0));
+        return ctx.execute_logical_plan(plan).await;
+    }
+    // SQL EXECUTE only exposes its stored plan after DataFusion binds the
+    // parameters. The returned DataFrame is still lazy at this point.
+    let is_execute = matches!(plan, LogicalPlan::Statement(Statement::Execute(_)));
+    let df = ctx.execute_logical_plan(plan).await?;
+    if !is_execute {
+        return Ok(df);
+    }
+    let (state, plan) = df.into_parts();
+    let plan = refresh_plan(plan, state.config_options())?;
+    Ok(DataFrame::new(state, plan))
 }
 
 #[cfg(test)]
@@ -182,6 +259,36 @@ mod tests {
         // and so is the runtime
         assert!(Arc::ptr_eq(&memory_pool(&alice), &memory_pool(&template)));
         assert!(Arc::ptr_eq(&memory_pool(&bob), &memory_pool(&template)));
+    }
+
+    #[tokio::test]
+    async fn prepared_functions_and_shared_views_follow_the_executing_session() {
+        let template = SessionContext::new();
+        let (alice, bob) = two_connections(&template).await;
+        set_time_zone(&alice, "Asia/Tokyo").await;
+        set_time_zone(&bob, "Asia/Kolkata").await;
+        sql(&alice, "create view clock as select now() as t")
+            .await
+            .unwrap();
+        let prepare = "prepare p as select t, from_unixtime(0) from clock";
+        let passes = alice.state().config_options().optimizer.max_passes;
+        sql(&alice, prepare).await.unwrap();
+        assert_eq!(alice.state().config_options().optimizer.max_passes, passes);
+        assert!(sql(&alice, prepare).await.is_err());
+        assert_eq!(alice.state().config_options().optimizer.max_passes, passes);
+        set_time_zone(&alice, "Asia/Dubai").await;
+
+        let df = sql(&alice, "execute p").await.unwrap();
+        for field in df.schema().fields() {
+            assert!(
+                matches!(field.data_type(), DataType::Timestamp(_, Some(zone)) if zone.as_ref() == "Asia/Dubai")
+            );
+        }
+        let df = sql(&bob, "select t from clock").await.unwrap();
+        assert_eq!(
+            df.schema().field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Nanosecond, Some("Asia/Kolkata".into()))
+        );
     }
 
     #[tokio::test]

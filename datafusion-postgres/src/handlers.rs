@@ -27,7 +27,7 @@ use crate::hooks::QueryHook;
 use crate::hooks::cursor::CursorStatementHook;
 use crate::hooks::set_show::SetShowHook;
 use crate::hooks::transactions::TransactionStatementHook;
-use crate::session::session_for;
+use crate::session::{execute_plan, refresh_plan, session_for};
 use crate::{client, planner};
 use arrow_pg::datatypes::df;
 use arrow_pg::datatypes::{arrow_schema_to_pg_fields, into_pg_type};
@@ -254,11 +254,7 @@ impl ExtendedQueryHandler for DfSessionService {
         let query = &portal.statement.statement.0;
         log::debug!("Received execute extended query: {query}");
         let session_context = self.session_for(client);
-        // Check query hooks first
-        if !self.query_hooks.is_empty()
-            && let (_, Some((statement, plan))) = &portal.statement.statement
-        {
-            // TODO: in the case where query hooks all return None, we do the param handling again later.
+        if let (_, Some((statement, plan))) = &portal.statement.statement {
             let param_types = planner::get_inferred_parameter_types(plan)
                 .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
             let wire_types = parameter_wire_types(plan)?;
@@ -279,61 +275,48 @@ impl ExtendedQueryHandler for DfSessionService {
                 &wire_type_refs,
             )?;
 
+            let refreshed = refresh_plan(plan.clone(), session_context.state().config_options())
+                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+            check_cached_schema(plan, &refreshed)?;
             for hook in &self.query_hooks {
                 if let Some(result) = hook
-                    .handle_extended_query(statement, plan, &param_values, &session_context, client)
+                    .handle_extended_query(
+                        statement,
+                        &refreshed,
+                        &param_values,
+                        &session_context,
+                        client,
+                    )
                     .await
                 {
                     return result;
                 }
             }
-        }
 
-        if let (_, Some((statement, plan))) = &portal.statement.statement {
-            let param_types = planner::get_inferred_parameter_types(plan)
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-            let wire_types = parameter_wire_types(plan)?;
-            let wire_type_refs: Vec<Option<&Type>> = wire_types.iter().map(Some).collect();
-            let inferenced: Vec<Option<DataType>> =
-                planner::ordered_parameter_entries(&param_types)
-                    .into_iter()
-                    .map(|(_, datatype)| datatype)
-                    .collect();
-            let inferenced_refs: Vec<Option<&DataType>> = inferenced
-                .iter()
-                .map(|datatype| datatype.as_ref())
-                .collect();
-
-            let param_values = df::deserialize_parameters_with_server_types(
-                portal,
-                &inferenced_refs,
-                &wire_type_refs,
-            )?;
-
-            let plan = plan
-                .clone()
-                .replace_params_with_values(&param_values)
-                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-
-            let dataframe = {
+            let dataframe = if matches!(statement, sqlparser::ast::Statement::Execute { .. }) {
+                // Resolve the name again: it may have been deallocated or
+                // replaced since the client described this portal.
+                let df = client::execute_statement(client, &session_context, query).await?;
+                check_cached_schema(plan, df.logical_plan())?;
+                df
+            } else {
+                let plan = refreshed
+                    .replace_params_with_values(&param_values)
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
                 let timeout = client::get_statement_timeout(client);
                 if let Some(timeout_duration) = timeout {
-                    tokio::time::timeout(
-                        timeout_duration,
-                        session_context.execute_logical_plan(plan),
-                    )
-                    .await
-                    .map_err(|_| {
-                        PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
-                            "ERROR".to_string(),
-                            "57014".to_string(), // query_canceled error code
-                            "canceling statement due to statement timeout".to_string(),
-                        )))
-                    })?
-                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                    tokio::time::timeout(timeout_duration, execute_plan(&session_context, plan))
+                        .await
+                        .map_err(|_| {
+                            PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+                                "ERROR".to_string(),
+                                "57014".to_string(), // query_canceled error code
+                                "canceling statement due to statement timeout".to_string(),
+                            )))
+                        })?
+                        .map_err(|e| PgWireError::ApiError(Box::new(e)))?
                 } else {
-                    session_context
-                        .execute_logical_plan(plan)
+                    execute_plan(&session_context, plan)
                         .await
                         .map_err(|e| PgWireError::ApiError(Box::new(e)))?
                 }
@@ -359,6 +342,31 @@ impl ExtendedQueryHandler for DfSessionService {
             Ok(Response::EmptyQuery)
         }
     }
+}
+
+/// A driver may already have cached the RowDescription from Parse. A zone
+/// change is fine, but timestamp and timestamptz have different wire OIDs.
+fn check_cached_schema(cached: &LogicalPlan, current: &LogicalPlan) -> PgWireResult<()> {
+    if cached.schema() == current.schema() {
+        return Ok(());
+    }
+    let fields = |p: &LogicalPlan| {
+        arrow_schema_to_pg_fields(p.schema().as_arrow(), &Format::UnifiedText, None)
+    };
+    if fields(cached)?
+        .iter()
+        .map(FieldInfo::datatype)
+        .ne(fields(current)?.iter().map(FieldInfo::datatype))
+    {
+        return Err(PgWireError::UserError(Box::new(
+            pgwire::error::ErrorInfo::new(
+                "ERROR".into(),
+                "0A000".into(),
+                "cached plan must not change result type".into(),
+            ),
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) async fn map_rows_affected_for_insert(df: &DataFrame) -> PgWireResult<Response> {
@@ -431,7 +439,22 @@ impl QueryParser for Parser {
         let logical_plan = state
             .statement_to_plan(Statement::Statement(Box::new(statement.clone())))
             .await
+            .and_then(|plan| refresh_plan(plan, state.config_options()))
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        // The EXECUTE statement itself has an empty schema. DataFusion's
+        // EXECUTE just binds the stored plan into a lazy DataFrame, which
+        // supplies the actual result schema for Describe without fetching rows.
+        let logical_plan = if matches!(
+            logical_plan,
+            LogicalPlan::Statement(datafusion::logical_expr::Statement::Execute(_))
+        ) {
+            execute_plan(&context, logical_plan)
+                .await
+                .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                .into_unoptimized_plan()
+        } else {
+            logical_plan
+        };
         Ok(Some((query, Some((statement, logical_plan)))))
     }
 

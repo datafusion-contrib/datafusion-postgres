@@ -79,6 +79,59 @@ def test_prepared_statements_stay_with_their_connection(alice, bob):
     print("  ✓ PREPARE on one connection is not EXECUTE-able from another")
 
 
+def test_cached_plans_and_views_use_the_executing_session(alice, bob):
+    def timezone(cur):
+        shown = scalar(cur, "SHOW timezone")
+        assert cur.connection.info.parameter_status("TimeZone") == shown
+        return shown
+
+    alice.execute("SET SESSION timezone TO 'Asia/Tokyo'")
+    bob.execute("SET \"timezone\" TO 'Asia/Kolkata'")
+    assert timezone(alice) == "Asia/Tokyo"
+    assert timezone(bob) == "Asia/Kolkata"
+    alice.execute("CREATE VIEW session_clock AS SELECT now() AS t")
+    try:
+        alice.execute("PREPARE clock AS SELECT now()::text, from_unixtime(0)::text")
+        cached = "SELECT now()::text AS cached_clock"
+        alice.execute(cached, prepare=True)
+        assert alice.fetchone()[0].endswith("+09:00")
+        alice.execute("SET timezone TO E'Asia/Kolkata'")
+        assert timezone(alice) == "Asia/Kolkata"
+        alice.execute(cached, prepare=True)
+        assert alice.fetchone()[0].endswith("+05:30")
+        alice.execute("EXECUTE clock", prepare=True)
+        assert all(value.endswith("+05:30") for value in alice.fetchone())
+        assert scalar(bob, "SELECT t::text FROM session_clock").endswith("+05:30")
+        typed = "SELECT now() AS typed_clock"
+        alice.execute(typed, prepare=True)
+        assert column_type(alice) == TIMESTAMPTZ_OID
+
+        alice.execute("SET statement_timeout = '1250ms'")
+        alice.execute("RESET ALL", prepare=True)
+        assert timezone(alice) == "UTC"
+        assert scalar(alice, "SHOW statement_timeout") == "0"
+        alice.execute("EXECUTE clock", prepare=True)
+        assert alice.fetchone()[1] == "1970-01-01T00:00:00"
+        # A cached description can't be used with a different wire type.
+        try:
+            alice.execute(typed, prepare=True)
+        except psycopg.errors.FeatureNotSupported as error:
+            assert "cached plan" in str(error), error
+        else:
+            raise AssertionError("expected a cached result type error")
+        alice.execute(typed, prepare=False)
+        assert column_type(alice) == TIMESTAMP_OID
+        assert timezone(bob) == "Asia/Kolkata"
+        assert scalar(bob, "SELECT t::text FROM session_clock").endswith("+05:30")
+        alice.execute("SELECT t FROM session_clock", prepare=True)
+        assert column_type(alice) == TIMESTAMP_OID
+        bob.execute("SELECT t FROM session_clock", prepare=True)
+        assert column_type(bob) == TIMESTAMPTZ_OID
+    finally:
+        alice.execute("DROP VIEW session_clock")
+    print("  ✓ Prepared plans and shared views use the executing connection's settings")
+
+
 def test_catalog_changes_are_visible_to_every_connection(alice, bob):
     alice.execute("DROP TABLE IF EXISTS session_visits")
     alice.execute("CREATE TABLE session_visits (id INT)")
@@ -104,6 +157,9 @@ def main():
 
             print("\n📝 Test 3: catalog")
             test_catalog_changes_are_visible_to_every_connection(a, b)
+
+            print("\n📝 Test 4: cached plans and shared views")
+            test_cached_plans_and_views_use_the_executing_session(a, b)
     finally:
         alice.close()
         bob.close()
