@@ -436,7 +436,11 @@ fn encode_values(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()> {
             ok,
         ),
         DataType::Boolean => sink.encode(arr.as_boolean(), ok),
-        DataType::Int8 => sink.encode(arr.as_primitive::<Int8Type>(), ok),
+        // Postgres has no 1-byte integer type (its internal `"char"` is not an
+        // integer), so Int8 is widened to int2 like the unsigned types below.
+        // postgres-types' `i8` writes a single byte, which would be misread by
+        // clients as a 2-byte int2.
+        DataType::Int8 => sink.encode(arr.as_primitive::<Int8Type>(), |v| ok(i16::from(v))),
         DataType::Int16 => sink.encode(arr.as_primitive::<Int16Type>(), ok),
         // Postgres `oid` is unsigned 32-bit, but is stored as Arrow Int32.
         DataType::Int32 if *sink.value_type() == Type::OID => {
@@ -1039,6 +1043,43 @@ mod tests {
         assert_eq!(
             encode(&decimal256, FieldFormat::Text).unwrap().1,
             b"-123.45"
+        );
+    }
+
+    /// Postgres has no 8-bit integer type: both `Int8` and `UInt8` columns are
+    /// `int2` on the wire, as 2-byte values in binary format.
+    #[test]
+    fn encodes_int8_and_uint8_as_int2() {
+        let int8: ArrayRef = Arc::new(Int8Array::from(vec![Some(-1), None]));
+        assert_eq!(
+            encode(&int8, FieldFormat::Text).unwrap(),
+            (Type::INT2, b"-1".to_vec())
+        );
+        assert_eq!(round_trip::<i16>(&int8), (Type::INT2, -1));
+
+        let uint8: ArrayRef = Arc::new(UInt8Array::from(vec![Some(255), None]));
+        assert_eq!(round_trip::<i16>(&uint8), (Type::INT2, 255));
+
+        let int8_list = list_column(
+            Arc::new(Int8Array::from(vec![Some(1), None, Some(-2)])),
+            |f| f,
+        );
+        assert_eq!(
+            round_trip::<Vec<Option<i16>>>(&int8_list),
+            (Type::INT2_ARRAY, vec![Some(1), None, Some(-2)])
+        );
+        assert_eq!(
+            encode(&int8_list, FieldFormat::Text).unwrap().1,
+            b"{1,NULL,-2}"
+        );
+
+        let uint8_list = list_column(
+            Arc::new(UInt8Array::from(vec![Some(1), None, Some(254)])),
+            |f| f,
+        );
+        assert_eq!(
+            round_trip::<Vec<Option<i16>>>(&uint8_list),
+            (Type::INT2_ARRAY, vec![Some(1), None, Some(254)])
         );
     }
 
