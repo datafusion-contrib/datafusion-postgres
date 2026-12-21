@@ -102,48 +102,6 @@ impl ToSqlText for PgChar<'_> {
     }
 }
 
-// TODO: remove when https://github.com/sunng87/pgwire/pull/510 is released
-/// A Postgres `uuid` value: its 16 bytes in binary format, and its hyphenated
-/// hexadecimal form in text format.
-#[derive(Debug)]
-struct PgUuid(uuid::Uuid);
-
-impl PgUuid {
-    fn from_slice(bytes: &[u8]) -> PgWireResult<Self> {
-        uuid::Uuid::from_slice(bytes)
-            .map(Self)
-            .map_err(|e| PgWireError::ApiError(Box::new(e)))
-    }
-}
-
-impl ToSql for PgUuid {
-    #[inline]
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<postgres_types::IsNull, ToSqlError> {
-        self.0.to_sql(ty, out)
-    }
-
-    #[inline]
-    fn accepts(ty: &Type) -> bool {
-        <uuid::Uuid as ToSql>::accepts(ty)
-    }
-
-    postgres_types::to_sql_checked!();
-}
-
-impl ToSqlText for PgUuid {
-    #[inline]
-    fn to_sql_text(
-        &self,
-        _ty: &Type,
-        out: &mut BytesMut,
-        _format_options: &pgwire::types::format::FormatOptions,
-    ) -> Result<postgres_types::IsNull, ToSqlError> {
-        use std::fmt::Write as _;
-        write!(out, "{}", self.0)?;
-        Ok(postgres_types::IsNull::No)
-    }
-}
-
 /// The elements of one pgvector row, borrowed from the Arrow values buffer.
 #[cfg(feature = "pgvector")]
 #[derive(Debug)]
@@ -471,10 +429,13 @@ fn encode_values(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()> {
         DataType::Binary => sink.encode(arr.as_binary::<i32>(), ok),
         DataType::LargeBinary => sink.encode(arr.as_binary::<i64>(), ok),
         DataType::BinaryView => sink.encode(arr.as_binary_view(), ok),
-        DataType::FixedSizeBinary(_) if *sink.value_type() == Type::UUID => sink
-            .encode(arr.as_fixed_size_binary(), |v| {
-                PgUuid::from_slice(v).map(Some)
-            }),
+        DataType::FixedSizeBinary(_) if *sink.value_type() == Type::UUID => {
+            sink.encode(arr.as_fixed_size_binary(), |v| {
+                uuid::Uuid::from_slice(v)
+                    .map(Some)
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))
+            })
+        }
         DataType::FixedSizeBinary(_) => sink.encode(arr.as_fixed_size_binary(), ok),
         DataType::Date32 => encode_dates::<Date32Type>(sink, arr),
         DataType::Date64 => encode_dates::<Date64Type>(sink, arr),

@@ -596,37 +596,6 @@ impl<'a> FromSqlText<'a> for JsonParam {
     }
 }
 
-// TODO: remove when https://github.com/sunng87/pgwire/pull/510 is released
-/// A Postgres `uuid` parameter.
-#[derive(Debug)]
-struct UuidParam(uuid::Uuid);
-
-impl<'a> postgres_types::FromSql<'a> for UuidParam {
-    #[inline]
-    fn from_sql(
-        ty: &Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        uuid::Uuid::from_sql(ty, raw).map(UuidParam)
-    }
-
-    #[inline]
-    fn accepts(ty: &Type) -> bool {
-        <uuid::Uuid as postgres_types::FromSql>::accepts(ty)
-    }
-}
-
-impl<'a> FromSqlText<'a> for UuidParam {
-    #[inline]
-    fn from_sql_text(
-        _ty: &Type,
-        input: &'a [u8],
-        _format_options: &FormatOptions,
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(UuidParam(uuid::Uuid::try_parse_ascii(input)?))
-    }
-}
-
 /// Decode a pgvector parameter value sent by a client over the wire. A
 /// `halfvec` value holds its elements widened from half precision.
 #[cfg(feature = "pgvector")]
@@ -982,9 +951,9 @@ where
                 coerce_interval_value,
                 no_extension,
             )?,
-            Type::UUID => param.convert::<UuidParam>(
+            Type::UUID => param.convert::<uuid::Uuid>(
                 |_| DataType::FixedSizeBinary(16),
-                |v, t| Ok(coerce_uuid_value(v.map(|UuidParam(uuid)| uuid), t)),
+                |v, t| Ok(coerce_uuid_value(v, t)),
                 |field| try_tag_extension(field, Uuid),
             )?,
             Type::JSON | Type::JSONB => param.convert::<JsonParam>(
