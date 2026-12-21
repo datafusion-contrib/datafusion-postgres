@@ -175,13 +175,7 @@ impl postgres_types::ToSql for PgVectorValue<'_> {
         PgVectorKind::from_oid(ty.oid()).is_some()
     }
 
-    fn to_sql_checked(
-        &self,
-        ty: &postgres_types::Type,
-        out: &mut BytesMut,
-    ) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        self.to_sql(ty, out)
-    }
+    postgres_types::to_sql_checked!();
 }
 
 #[cfg(feature = "pgvector")]
@@ -573,9 +567,8 @@ pub fn encode_value<T: Encoder>(
         return encode_geo(
             encoder,
             geoarrow_type,
-            &geoarrow_array,
+            geoarrow_array.as_ref(),
             idx,
-            arrow_field,
             pg_field,
         );
     }
@@ -598,19 +591,21 @@ pub fn encode_value<T: Encoder>(
         | DataType::FixedSizeList(_, _)
         | DataType::LargeList(_)
         | DataType::ListView(_)
-        | DataType::LargeListView(_) => {
-            if arr.is_null(idx) {
-                return encoder.encode_field(&None::<&[i8]>, pg_field);
-            }
-            let values = match arrow_type {
-                DataType::List(_) => arr.as_list::<i32>().value(idx),
-                DataType::FixedSizeList(_, _) => arr.as_fixed_size_list().value(idx),
-                DataType::LargeList(_) => arr.as_list::<i64>().value(idx),
-                DataType::ListView(_) => arr.as_list_view::<i32>().value(idx),
-                DataType::LargeListView(_) => arr.as_list_view::<i64>().value(idx),
-                _ => unreachable!("matched by the outer arm"),
-            };
-            encode_list(encoder, values, pg_field)
+        | DataType::LargeListView(_)
+            if arr.is_null(idx) =>
+        {
+            encoder.encode_field(&None::<&[i8]>, pg_field)
+        }
+        DataType::List(_) => encode_list(encoder, arr.as_list::<i32>().value(idx), pg_field),
+        DataType::FixedSizeList(_, _) => {
+            encode_list(encoder, arr.as_fixed_size_list().value(idx), pg_field)
+        }
+        DataType::LargeList(_) => encode_list(encoder, arr.as_list::<i64>().value(idx), pg_field),
+        DataType::ListView(_) => {
+            encode_list(encoder, arr.as_list_view::<i32>().value(idx), pg_field)
+        }
+        DataType::LargeListView(_) => {
+            encode_list(encoder, arr.as_list_view::<i64>().value(idx), pg_field)
         }
         // Avoids building a null array per row in `encode_values`.
         DataType::Null => encoder.encode_field(&None::<&str>, pg_field),
@@ -620,7 +615,7 @@ pub fn encode_value<T: Encoder>(
                 let Some(key) = arr.key(idx) else {
                     return encoder.encode_field(&None::<i8>, pg_field);
                 };
-                let inner_arrow_field = Field::new(pg_field.name(), *value_type.clone(), true);
+                let inner_arrow_field = Field::new(pg_field.name(), value_type.as_ref().clone(), true);
                 encode_value(encoder, arr.values(), key, &inner_arrow_field, pg_field)
             }
             key_type => Err(PgWireError::ApiError(ToSqlError::from(format!(
