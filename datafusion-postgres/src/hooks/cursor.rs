@@ -128,8 +128,7 @@ async fn handle_declare(
             }
         };
 
-        let df = session_context
-            .sql(&for_query)
+        let df = crate::session::sql(session_context, &for_query)
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
 
