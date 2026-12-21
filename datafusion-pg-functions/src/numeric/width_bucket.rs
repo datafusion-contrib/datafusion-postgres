@@ -16,12 +16,9 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveBuilder};
-
-use datafusion::arrow::array::Array;
-use datafusion::arrow::datatypes::{
-    DataType, Field, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, PrimitiveBuilder};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Int64Type};
 use datafusion::common::{Result, exec_err};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
@@ -135,20 +132,15 @@ fn equal_width_form(args: &[ArrayRef]) -> Result<ColumnarValue> {
         DataType::Int64 => count.as_primitive::<Int64Type>().iter().next().flatten(),
         other => return exec_err!("width_bucket count must be int4/int8, got {other:?}"),
     };
-    let Some(count) = counts else {
+    let Some(count) = counts.filter(|&c| c > 0) else {
         return exec_err!("width_bucket count must be a positive integer");
     };
-    if count <= 0 {
-        return exec_err!("width_bucket count must be a positive integer");
-    }
 
+    let operand = as_f64(operand)?;
+    let bounds = (first_f64(low)?, first_f64(high)?);
     let mut out: PrimitiveBuilder<Int32Type> = PrimitiveBuilder::with_capacity(operand.len());
-    for i in 0..operand.len() {
-        let (Some(op), Some(lo), Some(hi)) = (
-            scalar_f64(operand, i),
-            scalar_f64(low, 0),
-            scalar_f64(high, 0),
-        ) else {
+    for op in operand.iter() {
+        let (Some(op), (Some(lo), Some(hi))) = (op, bounds) else {
             out.append_null();
             continue;
         };
@@ -164,11 +156,8 @@ fn equal_width_form(args: &[ArrayRef]) -> Result<ColumnarValue> {
 fn equal_width_bucket_f64(op: f64, low: f64, high: f64, count: i64) -> i64 {
     // Postgres semantics: operand < low -> 0; operand >= high -> count+1;
     // otherwise 1 + floor(count * (op - low) / (high - low)).
-    if op.is_nan() {
-        // Postgres treats NaN the same as "below low" (returns 0).
-        return 0;
-    }
-    if op < low {
+    // Postgres treats NaN the same as "below low".
+    if op.is_nan() || op < low {
         0
     } else if op >= high {
         count + 1
@@ -195,39 +184,33 @@ fn thresholds_form(args: &[ArrayRef]) -> Result<ColumnarValue> {
     };
 
     let mut out: PrimitiveBuilder<Int32Type> = PrimitiveBuilder::with_capacity(operand.len());
-    for i in 0..operand.len() {
-        let Some(op) = scalar_f64(operand, i) else {
+    for op in as_f64(operand)?.iter() {
+        let Some(op) = op else {
             out.append_null();
             continue;
         };
         // Postgres: returns the bucket number = (index of first threshold that
         // op <) + 0 if op is below the first threshold. Equivalently, number
-        // of thresholds op >=, clamped to [0, len].
-        if op.is_nan() {
-            out.append_value(0);
-            continue;
-        }
+        // of thresholds op >=, clamped to [0, len]; a NaN operand is >= none.
         let bucket = thresholds_list.iter().filter(|&&t| op >= t).count();
         out.append_value(bucket as i32);
     }
     Ok(ColumnarValue::Array(Arc::new(out.finish())))
 }
 
-/// Read row `i` of `arr` as `Option<f64>`. Only meaningful for primitive
-/// numeric arrays; non-numeric types return an error upstream.
-fn scalar_f64(arr: &ArrayRef, i: usize) -> Option<f64> {
-    if arr.is_null(i) {
-        return None;
+/// `arr` (a float array) as `Float64`; widening `Float32` is exact.
+fn as_f64(arr: &ArrayRef) -> Result<Float64Array> {
+    Ok(cast(arr, &DataType::Float64)?
+        .as_primitive::<Float64Type>()
+        .clone())
+}
+
+/// The first row of the float array `arr`, as `f64`.
+fn first_f64(arr: &ArrayRef) -> Result<Option<f64>> {
+    if arr.is_empty() {
+        return Ok(None);
     }
-    match arr.data_type() {
-        DataType::Float64 => Some(arr.as_primitive::<Float64Type>().value(i)),
-        DataType::Float32 => Some(arr.as_primitive::<Float32Type>().value(i) as f64),
-        DataType::Int64 => Some(arr.as_primitive::<Int64Type>().value(i) as f64),
-        DataType::Int32 => Some(arr.as_primitive::<Int32Type>().value(i) as f64),
-        DataType::Int16 => Some(arr.as_primitive::<Int16Type>().value(i) as f64),
-        DataType::Int8 => Some(arr.as_primitive::<Int8Type>().value(i) as f64),
-        _ => None,
-    }
+    Ok(as_f64(&arr.slice(0, 1))?.iter().next().flatten())
 }
 
 fn as_f64_list(arr: &ArrayRef) -> Option<Vec<f64>> {

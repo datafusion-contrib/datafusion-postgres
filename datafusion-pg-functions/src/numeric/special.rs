@@ -20,148 +20,45 @@
 //! Postgres's `gamma(0)` returns `Infinity` and `gamma(-integer)` returns
 //! `NaN` or raises an error depending on platform; we match libm's behavior.
 
-use std::sync::Arc;
+use super::util::float_unary_udf;
 
-use datafusion::arrow::array::Array;
-use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveBuilder};
-use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
-use datafusion::common::{Result, exec_err};
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-};
-
-/// Build a one-argument UDF that applies a pure `f64 -> f64` op elementwise,
-/// returning the same float type as its input.
-macro_rules! special_unary_udf {
-    (
-        $(#[$meta:meta])*
-        struct $struct_name:ident;
-        name = $sql_name:literal;
-        op = $f64_impl:expr;
-    ) => {
-        $(#[$meta])*
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct $struct_name {
-            signature: Signature,
-        }
-
-        impl Default for $struct_name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl $struct_name {
-            pub fn new() -> Self {
-                Self {
-                    signature: Signature::uniform(
-                        1,
-                        vec![DataType::Float64, DataType::Float32],
-                        Volatility::Immutable,
-                    ),
-                }
-            }
-        }
-
-        impl ScalarUDFImpl for $struct_name {
-            fn name(&self) -> &str {
-                $sql_name
-            }
-
-            fn signature(&self) -> &Signature {
-                &self.signature
-            }
-
-            fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-                match arg_types[0] {
-                    DataType::Float32 => Ok(DataType::Float32),
-                    _ => Ok(DataType::Float64),
-                }
-            }
-
-            fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-                let args = ColumnarValue::values_to_arrays(&args.args)?;
-                if args.len() != 1 {
-                    return exec_err!("{} expects exactly 1 argument, got {}", $sql_name, args.len());
-                }
-                let op: fn(f64) -> f64 = $f64_impl;
-                let out: ArrayRef = match args[0].data_type() {
-                    DataType::Float64 => {
-                        let a = args[0].as_primitive::<Float64Type>();
-                        let mut b = PrimitiveBuilder::<Float64Type>::with_capacity(a.len());
-                        for i in 0..a.len() {
-                            if a.is_null(i) {
-                                b.append_null();
-                            } else {
-                                b.append_value(op(a.value(i)));
-                            }
-                        }
-                        Arc::new(b.finish())
-                    }
-                    DataType::Float32 => {
-                        let a = args[0].as_primitive::<Float32Type>();
-                        let mut b = PrimitiveBuilder::<Float32Type>::with_capacity(a.len());
-                        for i in 0..a.len() {
-                            if a.is_null(i) {
-                                b.append_null();
-                            } else {
-                                b.append_value(op(a.value(i) as f64) as f32);
-                            }
-                        }
-                        Arc::new(b.finish())
-                    }
-                    other => return exec_err!("{} requires float input, got {other:?}", $sql_name),
-                };
-                Ok(ColumnarValue::Array(out))
-            }
-        }
-    };
-}
-
-special_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `erf(x)` — Gauss error function.
-    struct ErfUDF;
-    name = "erf";
-    op = |x: f64| libm::erf(x);
-}
+    ErfUDF,
+    create_erf_udf,
+    "erf",
+    f64_op = libm::erf
+);
 
-special_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `erfc(x)` — complementary error function `1 - erf(x)`.
-    struct ErfcUDF;
-    name = "erfc";
-    op = |x: f64| libm::erfc(x);
-}
+    ErfcUDF,
+    create_erfc_udf,
+    "erfc",
+    f64_op = libm::erfc
+);
 
-special_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `gamma(x)` — true gamma function.
-    struct GammaUDF;
-    name = "gamma";
-    op = |x: f64| libm::tgamma(x);
-}
+    GammaUDF,
+    create_gamma_udf,
+    "gamma",
+    f64_op = libm::tgamma
+);
 
-special_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `lgamma(x)` — natural log of `|gamma(x)|`.
-    struct LgammaUDF;
-    name = "lgamma";
-    op = |x: f64| libm::lgamma_r(x).0;
-}
-
-pub fn create_erf_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(ErfUDF::default())
-}
-pub fn create_erfc_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(ErfcUDF::default())
-}
-pub fn create_gamma_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(GammaUDF::default())
-}
-pub fn create_lgamma_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(LgammaUDF::default())
-}
+    LgammaUDF,
+    create_lgamma_udf,
+    "lgamma",
+    f64_op = |x| libm::lgamma_r(x).0
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::Float64Type;
     use datafusion::prelude::SessionContext;
 
     async fn run_f64(ctx: &SessionContext, sql: &str) -> Option<f64> {

@@ -28,175 +28,74 @@
 //! IEEE infinity (`f64::INFINITY`), which mirrors what `cot(0)` yields inside
 //! DataFusion.
 
-use std::sync::Arc;
-
-use datafusion::arrow::array::Array;
-use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveBuilder};
-use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, exec_err};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 
-const DEG2RAD_F64: f64 = std::f64::consts::PI / 180.0;
-const RAD2DEG_F64: f64 = 180.0 / std::f64::consts::PI;
-const DEG2RAD_F32: f32 = std::f32::consts::PI / 180.0;
-const RAD2DEG_F32: f32 = 180.0 / std::f32::consts::PI;
-
-/// Build a one-argument UDF whose body is `op(arg)`, accepting f32 or f64 and
-/// returning the same type. Used for the degree-variant trig functions.
-macro_rules! degree_unary_udf {
-    (
-        $(#[$meta:meta])*
-        struct $struct_name:ident;
-        name = $sql_name:literal;
-        f64 = $f64_impl:expr;
-        f32 = $f32_impl:expr;
-    ) => {
-        $(#[$meta])*
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        pub struct $struct_name {
-            signature: Signature,
-        }
-
-        impl Default for $struct_name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl $struct_name {
-            pub fn new() -> Self {
-                use DataType::*;
-                Self {
-                    signature: Signature::uniform(1, vec![Float64, Float32], Volatility::Immutable),
-                }
-            }
-        }
-
-        impl ScalarUDFImpl for $struct_name {
-            fn name(&self) -> &str {
-                $sql_name
-            }
-
-            fn signature(&self) -> &Signature {
-                &self.signature
-            }
-
-            fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-                match arg_types[0] {
-                    DataType::Float32 => Ok(DataType::Float32),
-                    _ => Ok(DataType::Float64),
-                }
-            }
-
-            fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-                let args = ColumnarValue::values_to_arrays(&args.args)?;
-                if args.len() != 1 {
-                    return exec_err!("{} expects exactly 1 argument, got {}", $sql_name, args.len());
-                }
-                let out: ArrayRef = match args[0].data_type() {
-                    DataType::Float64 => {
-                        let f64_impl: fn(f64) -> f64 = $f64_impl;
-                        Arc::new(unary_f64(&args[0], f64_impl)?.finish())
-                    }
-                    DataType::Float32 => {
-                        let f32_impl: fn(f32) -> f32 = $f32_impl;
-                        Arc::new(unary_f32(&args[0], f32_impl)?.finish())
-                    }
-                    other => return exec_err!("{} requires float input, got {other:?}", $sql_name),
-                };
-                Ok(ColumnarValue::Array(out))
-            }
-        }
-    };
-}
-
-fn unary_f64(arr: &ArrayRef, op: fn(f64) -> f64) -> Result<PrimitiveBuilder<Float64Type>> {
-    let a = arr.as_primitive::<Float64Type>();
-    let mut out = PrimitiveBuilder::<Float64Type>::with_capacity(a.len());
-    for i in 0..a.len() {
-        if a.is_null(i) {
-            out.append_null();
-        } else {
-            out.append_value(op(a.value(i)));
-        }
-    }
-    Ok(out)
-}
-
-fn unary_f32(arr: &ArrayRef, op: fn(f32) -> f32) -> Result<PrimitiveBuilder<Float32Type>> {
-    let a = arr.as_primitive::<Float32Type>();
-    let mut out = PrimitiveBuilder::<Float32Type>::with_capacity(a.len());
-    for i in 0..a.len() {
-        if a.is_null(i) {
-            out.append_null();
-        } else {
-            out.append_value(op(a.value(i)));
-        }
-    }
-    Ok(out)
-}
+use super::util::{float_binary, float_return_type, float_unary_udf};
 
 // ---- forward degree functions: degrees -> radians, then trig fn ----------
 
-degree_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `sind(x)` — sine of `x` degrees.
-    struct SindUDF;
-    name = "sind";
-    f64 = |x: f64| x.to_radians().sin();
-    f32 = |x: f32| x.to_radians().sin();
-}
+    SindUDF,
+    create_sind_udf,
+    "sind",
+    op = |x| x.to_radians().sin()
+);
 
-degree_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `cosd(x)` — cosine of `x` degrees.
-    struct CosdUDF;
-    name = "cosd";
-    f64 = |x: f64| x.to_radians().cos();
-    f32 = |x: f32| x.to_radians().cos();
-}
+    CosdUDF,
+    create_cosd_udf,
+    "cosd",
+    op = |x| x.to_radians().cos()
+);
 
-degree_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `tand(x)` — tangent of `x` degrees.
-    struct TandUDF;
-    name = "tand";
-    f64 = |x: f64| x.to_radians().tan();
-    f32 = |x: f32| x.to_radians().tan();
-}
+    TandUDF,
+    create_tand_udf,
+    "tand",
+    op = |x| x.to_radians().tan()
+);
 
-degree_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `cotd(x)` — cotangent of `x` degrees.
-    struct CotdUDF;
-    name = "cotd";
-    f64 = |x: f64| 1.0 / x.to_radians().tan();
-    f32 = |x: f32| 1.0 / x.to_radians().tan();
-}
+    CotdUDF,
+    create_cotd_udf,
+    "cotd",
+    op = |x| 1.0 / x.to_radians().tan()
+);
 
 // ---- inverse degree functions: trig^-1, then radians -> degrees ----------
 
-degree_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `asind(x)` — arcsine in degrees.
-    struct AsindUDF;
-    name = "asind";
-    f64 = |x: f64| x.asin().to_degrees();
-    f32 = |x: f32| x.asin().to_degrees();
-}
+    AsindUDF,
+    create_asind_udf,
+    "asind",
+    op = |x| x.asin().to_degrees()
+);
 
-degree_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `acosd(x)` — arccosine in degrees.
-    struct AcosdUDF;
-    name = "acosd";
-    f64 = |x: f64| x.acos().to_degrees();
-    f32 = |x: f32| x.acos().to_degrees();
-}
+    AcosdUDF,
+    create_acosd_udf,
+    "acosd",
+    op = |x| x.acos().to_degrees()
+);
 
-degree_unary_udf! {
+float_unary_udf!(
     /// PostgreSQL `atand(x)` — arctangent in degrees.
-    struct AtandUDF;
-    name = "atand";
-    f64 = |x: f64| x.atan().to_degrees();
-    f32 = |x: f32| x.atan().to_degrees();
-}
+    AtandUDF,
+    create_atand_udf,
+    "atand",
+    op = |x| x.atan().to_degrees()
+);
 
 // ---- atan2d: two-argument form -------------------------------------------
 
@@ -217,8 +116,8 @@ impl Atan2dUDF {
         Self {
             signature: Signature::one_of(
                 vec![
-                    datafusion::logical_expr::TypeSignature::Exact(vec![Float64, Float64]),
-                    datafusion::logical_expr::TypeSignature::Exact(vec![Float32, Float32]),
+                    TypeSignature::Exact(vec![Float64, Float64]),
+                    TypeSignature::Exact(vec![Float32, Float32]),
                 ],
                 Volatility::Immutable,
             ),
@@ -236,100 +135,24 @@ impl ScalarUDFImpl for Atan2dUDF {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types[0] {
-            DataType::Float32 => Ok(DataType::Float32),
-            _ => Ok(DataType::Float64),
-        }
+        Ok(float_return_type(arg_types))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let args = ColumnarValue::values_to_arrays(&args.args)?;
-        if args.len() != 2 {
+        let [y, x] = args.as_slice() else {
             return exec_err!("atan2d expects 2 arguments, got {}", args.len());
-        }
-        let out: ArrayRef = match args[0].data_type() {
-            DataType::Float64 => {
-                Arc::new(binary_f64(&args[0], &args[1], |y, x| y.atan2(x).to_degrees())?.finish())
-            }
-            DataType::Float32 => {
-                Arc::new(binary_f32(&args[0], &args[1], |y, x| y.atan2(x).to_degrees())?.finish())
-            }
-            other => return exec_err!("atan2d requires float operands, got {other:?}"),
         };
-        Ok(ColumnarValue::Array(out))
+        Ok(ColumnarValue::Array(float_binary(
+            "atan2d",
+            y,
+            x,
+            |y, x| y.atan2(x).to_degrees(),
+            |y, x| y.atan2(x).to_degrees(),
+        )?))
     }
 }
 
-fn binary_f64(
-    y: &ArrayRef,
-    x: &ArrayRef,
-    op: fn(f64, f64) -> f64,
-) -> Result<PrimitiveBuilder<Float64Type>> {
-    let y = y.as_primitive::<Float64Type>();
-    let x = x.as_primitive::<Float64Type>();
-    let len = y.len().max(x.len());
-    let mut out = PrimitiveBuilder::<Float64Type>::with_capacity(len);
-    for i in 0..len {
-        let j = if y.len() == 1 { 0 } else { i };
-        let k = if x.len() == 1 { 0 } else { i };
-        if y.is_null(j) || x.is_null(k) {
-            out.append_null();
-        } else {
-            out.append_value(op(y.value(j), x.value(k)));
-        }
-    }
-    Ok(out)
-}
-
-fn binary_f32(
-    y: &ArrayRef,
-    x: &ArrayRef,
-    op: fn(f32, f32) -> f32,
-) -> Result<PrimitiveBuilder<Float32Type>> {
-    let y = y.as_primitive::<Float32Type>();
-    let x = x.as_primitive::<Float32Type>();
-    let len = y.len().max(x.len());
-    let mut out = PrimitiveBuilder::<Float32Type>::with_capacity(len);
-    for i in 0..len {
-        let j = if y.len() == 1 { 0 } else { i };
-        let k = if x.len() == 1 { 0 } else { i };
-        if y.is_null(j) || x.is_null(k) {
-            out.append_null();
-        } else {
-            out.append_value(op(y.value(j), x.value(k)));
-        }
-    }
-    Ok(out)
-}
-
-// Keep DEG2RAD / RAD2DEG constants referenced even though we now use
-// f64::to_radians / to_degrees (built-in equivalents).
-#[allow(dead_code)]
-const _: (f64, f64, f32, f32) = (DEG2RAD_F64, RAD2DEG_F64, DEG2RAD_F32, RAD2DEG_F32);
-
-// ---- Constructors --------------------------------------------------------
-
-pub fn create_sind_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(SindUDF::default())
-}
-pub fn create_cosd_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(CosdUDF::default())
-}
-pub fn create_tand_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(TandUDF::default())
-}
-pub fn create_cotd_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(CotdUDF::default())
-}
-pub fn create_asind_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(AsindUDF::default())
-}
-pub fn create_acosd_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(AcosdUDF::default())
-}
-pub fn create_atand_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(AtandUDF::default())
-}
 pub fn create_atan2d_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(Atan2dUDF::default())
 }
@@ -337,6 +160,8 @@ pub fn create_atan2d_udf() -> ScalarUDF {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::Float64Type;
     use datafusion::prelude::SessionContext;
 
     async fn run_f64(ctx: &SessionContext, sql: &str) -> Option<f64> {

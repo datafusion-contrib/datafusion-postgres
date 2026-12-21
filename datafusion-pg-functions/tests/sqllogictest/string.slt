@@ -205,6 +205,12 @@ SELECT format('[%*s]', 5, 'x')
 ----
 [    x]
 
+# %L quotes like quote_literal, including the E'' form for backslashes.
+query T
+SELECT format('%L', 'a\b')
+----
+E'a\\b'
+
 # Format string and arguments taken from columns; a NULL argument renders as
 # NULL with %L and a NULL format string yields NULL.
 query IT

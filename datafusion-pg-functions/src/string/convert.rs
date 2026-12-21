@@ -11,219 +11,86 @@
 //! `37777777777`. `NULL` propagates to `NULL`. We support both `int4` and
 //! `int8` inputs; the width follows the input type.
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Int32Type, Int64Type};
-use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
-};
+use datafusion::common::{Result, internal_err};
+use datafusion::functions::utils::make_scalar_function;
+use datafusion::logical_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 
-// ---------------------------------------------------------------------------
-// to_bin(int) → text
-// ---------------------------------------------------------------------------
+use super::simple_udf;
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct ToBinUDF {
-    signature: Signature,
+fn int_signature() -> Signature {
+    Signature::one_of(
+        vec![
+            TypeSignature::Exact(vec![DataType::Int32]),
+            TypeSignature::Exact(vec![DataType::Int64]),
+        ],
+        Volatility::Immutable,
+    )
 }
 
-impl Default for ToBinUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::Exact(vec![DataType::Int32]),
-                    TypeSignature::Exact(vec![DataType::Int64]),
-                ],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for ToBinUDF {
-    fn name(&self) -> &str {
-        "to_bin"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let mut builder = StringBuilder::with_capacity(arr.len(), arr.len() * 10);
-                match arr.data_type() {
-                    DataType::Int32 => {
-                        let typed = arr.as_primitive::<Int32Type>();
-                        for i in 0..typed.len() {
-                            if typed.is_null(i) {
-                                builder.append_null();
-                            } else {
-                                builder.append_value(bin_i32(typed.value(i)));
-                            }
-                        }
-                    }
-                    DataType::Int64 => {
-                        let typed = arr.as_primitive::<Int64Type>();
-                        for i in 0..typed.len() {
-                            if typed.is_null(i) {
-                                builder.append_null();
-                            } else {
-                                builder.append_value(bin_i64(typed.value(i)));
-                            }
-                        }
-                    }
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "to_bin: unsupported input type {other}"
-                        )));
-                    }
+/// Render every value of `args[0]` (`int4` or `int8`) with `fmt`. Negative
+/// values are rendered in two's complement of the input's width: an `int4`
+/// is reinterpreted as `u32` before being zero-extended to `u64`.
+fn int_to_text(
+    name: &'static str,
+    args: &[ColumnarValue],
+    fmt: fn(&mut StringBuilder, u64) -> std::fmt::Result,
+) -> Result<ColumnarValue> {
+    make_scalar_function(
+        |arrays: &[ArrayRef]| {
+            let arr = &arrays[0];
+            let values: Box<dyn Iterator<Item = Option<u64>>> = match arr.data_type() {
+                DataType::Int32 => Box::new(
+                    arr.as_primitive::<Int32Type>()
+                        .iter()
+                        .map(|v| v.map(|v| v as u32 as u64)),
+                ),
+                DataType::Int64 => Box::new(
+                    arr.as_primitive::<Int64Type>()
+                        .iter()
+                        .map(|v| v.map(|v| v as u64)),
+                ),
+                other => return internal_err!("{name}: unsupported input type {other}"),
+            };
+            let mut builder = StringBuilder::with_capacity(arr.len(), arr.len() * 10);
+            for v in values {
+                if let Some(v) = v {
+                    // Writing to a `StringBuilder` cannot fail.
+                    let _ = fmt(&mut builder, v);
+                    builder.append_value("");
+                } else {
+                    builder.append_null();
                 }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
             }
-            ColumnarValue::Scalar(sv) => match sv {
-                ScalarValue::Int32(Some(v)) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(bin_i32(*v)))))
-                }
-                ScalarValue::Int64(Some(v)) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(bin_i64(*v)))))
-                }
-                ScalarValue::Int32(None) | ScalarValue::Int64(None) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-                }
-                _ => Err(DataFusionError::Internal(
-                    "to_bin: unexpected scalar type".into(),
-                )),
-            },
-        }
-    }
+            Ok(Arc::new(builder.finish()) as ArrayRef)
+        },
+        vec![],
+    )(args)
 }
 
-/// Binary text of an `int4`, two's-complement (32-bit width for negatives).
-fn bin_i32(v: i32) -> String {
-    format!("{:b}", v as u32)
-}
+simple_udf!(
+    /// PostgreSQL `to_bin(integer)`.
+    ToBinUDF,
+    create_to_bin_udf,
+    "to_bin",
+    signature = int_signature(),
+    returns = DataType::Utf8,
+    invoke = |args| int_to_text("to_bin", args, |b, v| write!(b, "{v:b}")),
+);
 
-/// Binary text of an `int8`, two's-complement (64-bit width for negatives).
-fn bin_i64(v: i64) -> String {
-    format!("{:b}", v as u64)
-}
-
-// ---------------------------------------------------------------------------
-// to_oct(int) → text
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct ToOctUDF {
-    signature: Signature,
-}
-
-impl Default for ToOctUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::Exact(vec![DataType::Int32]),
-                    TypeSignature::Exact(vec![DataType::Int64]),
-                ],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for ToOctUDF {
-    fn name(&self) -> &str {
-        "to_oct"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let mut builder = StringBuilder::with_capacity(arr.len(), arr.len() * 10);
-                match arr.data_type() {
-                    DataType::Int32 => {
-                        let typed = arr.as_primitive::<Int32Type>();
-                        for i in 0..typed.len() {
-                            if typed.is_null(i) {
-                                builder.append_null();
-                            } else {
-                                builder.append_value(oct_i32(typed.value(i)));
-                            }
-                        }
-                    }
-                    DataType::Int64 => {
-                        let typed = arr.as_primitive::<Int64Type>();
-                        for i in 0..typed.len() {
-                            if typed.is_null(i) {
-                                builder.append_null();
-                            } else {
-                                builder.append_value(oct_i64(typed.value(i)));
-                            }
-                        }
-                    }
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "to_oct: unsupported input type {other}"
-                        )));
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(sv) => match sv {
-                ScalarValue::Int32(Some(v)) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(oct_i32(*v)))))
-                }
-                ScalarValue::Int64(Some(v)) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(oct_i64(*v)))))
-                }
-                ScalarValue::Int32(None) | ScalarValue::Int64(None) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-                }
-                _ => Err(DataFusionError::Internal(
-                    "to_oct: unexpected scalar type".into(),
-                )),
-            },
-        }
-    }
-}
-
-/// Octal text of an `int4`, two's-complement (32-bit width for negatives).
-fn oct_i32(v: i32) -> String {
-    format!("{:o}", v as u32)
-}
-
-/// Octal text of an `int8`, two's-complement (64-bit width for negatives).
-fn oct_i64(v: i64) -> String {
-    format!("{:o}", v as u64)
-}
-
-pub fn create_to_bin_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(ToBinUDF::default())
-}
-
-pub fn create_to_oct_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(ToOctUDF::default())
-}
+simple_udf!(
+    /// PostgreSQL `to_oct(integer)`.
+    ToOctUDF,
+    create_to_oct_udf,
+    "to_oct",
+    signature = int_signature(),
+    returns = DataType::Utf8,
+    invoke = |args| int_to_text("to_oct", args, |b, v| write!(b, "{v:o}")),
+);
 
 #[cfg(test)]
 mod tests {

@@ -86,8 +86,8 @@ impl ScalarUDFImpl for RandomNormalUDF {
         let (mean, stddev): (f64, f64) = match arrays.len() {
             0 => (0.0, 1.0),
             2 => {
-                let m = extract_scalar_f64(&arrays[0])?.unwrap_or(0.0);
-                let s = extract_scalar_f64(&arrays[1])?.unwrap_or(1.0);
+                let m = first_f64(&arrays[0]).unwrap_or(0.0);
+                let s = first_f64(&arrays[1]).unwrap_or(1.0);
                 if s < 0.0 {
                     return exec_err!("stddev must be non-negative, got {s}");
                 }
@@ -102,8 +102,9 @@ impl ScalarUDFImpl for RandomNormalUDF {
         // distinct samples rather than a single scalar.
         let len = num_rows.max(1);
         let mut out = Float64Builder::with_capacity(len);
+        let mut rng = rng();
         for _ in 0..len {
-            out.append_value(mean + stddev * box_muller());
+            out.append_value(mean + stddev * box_muller(&mut rng));
         }
         Ok(ColumnarValue::Array(Arc::new(out.finish())))
     }
@@ -111,20 +112,13 @@ impl ScalarUDFImpl for RandomNormalUDF {
 
 /// Pull the first row of `arr` as `Option<f64>`. Used to extract the scalar
 /// `mean`/`stddev` arguments.
-fn extract_scalar_f64(arr: &ArrayRef) -> Result<Option<f64>> {
+fn first_f64(arr: &ArrayRef) -> Option<f64> {
     let a = arr.as_primitive::<Float64Type>();
-    if a.len() == 1 && !a.is_null(0) {
-        Ok(Some(a.value(0)))
-    } else if a.is_empty() || a.is_null(0) {
-        Ok(None)
-    } else {
-        Ok(Some(a.value(0)))
-    }
+    (!a.is_empty() && a.is_valid(0)).then(|| a.value(0))
 }
 
 /// Standard Box–Muller transform: produces a single N(0, 1) sample.
-fn box_muller() -> f64 {
-    let mut rng = rng();
+fn box_muller(rng: &mut impl RngExt) -> f64 {
     // Two independent uniforms in (0, 1]; rejection-sample u1 to avoid log(0).
     let u1: f64 = loop {
         let v = rng.random::<f64>();

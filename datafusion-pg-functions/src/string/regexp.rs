@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
@@ -45,11 +45,7 @@ fn build_regex(pattern: &str, flags: &str) -> Result<Regex> {
             's' => pat.push_str("(?s)"),
             'x' => pat.push_str("(?x)"),
             'g' | 'w' | 'p' => {} // global / ascii-/unicode-wildcard: no regex-crate effect
-            _ => {
-                return Err(DataFusionError::Execution(format!(
-                    "regexp: unsupported flag '{f}'"
-                )));
-            }
+            _ => return exec_err!("regexp: unsupported flag '{f}'"),
         }
     }
     if case_insensitive {
@@ -59,6 +55,22 @@ fn build_regex(pattern: &str, flags: &str) -> Result<Regex> {
     Regex::new(&pat).map_err(|e| {
         DataFusionError::Execution(format!("regexp: invalid pattern '{pattern}': {e}"))
     })
+}
+
+/// The optional `Int32` scalar argument `i`, if given and not NULL.
+fn scalar_i32(args: &[ColumnarValue], i: usize) -> Option<i32> {
+    match args.get(i) {
+        Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(v)))) => Some(*v),
+        _ => None,
+    }
+}
+
+/// The optional `Utf8` scalar argument `i`, if given and not NULL.
+fn scalar_str(args: &[ColumnarValue], i: usize) -> Option<&str> {
+    match args.get(i) {
+        Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(v)))) => Some(v),
+        _ => None,
+    }
 }
 
 /// Return the byte offset of the `skip`-th (0-based) char, or `None` if the
@@ -125,22 +137,10 @@ impl ScalarUDFImpl for RegexpSubstrUDF {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let start: i32 = match args.args.get(2) {
-            Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(v)))) => *v,
-            _ => 1,
-        };
-        let n: i32 = match args.args.get(3) {
-            Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(v)))) => *v,
-            _ => 1,
-        };
-        let flags: String = match args.args.get(4) {
-            Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(f)))) => f.clone(),
-            _ => String::new(),
-        };
-        let subexpr: Option<i32> = match args.args.get(5) {
-            Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(v)))) => Some(*v),
-            _ => None,
-        };
+        let start = scalar_i32(&args.args, 2).unwrap_or(1);
+        let n = scalar_i32(&args.args, 3).unwrap_or(1);
+        let flags = scalar_str(&args.args, 4).unwrap_or("");
+        let subexpr = scalar_i32(&args.args, 5);
 
         match (&args.args[0], &args.args[1]) {
             (ColumnarValue::Scalar(ScalarValue::Utf8(None)), _)
@@ -151,18 +151,13 @@ impl ScalarUDFImpl for RegexpSubstrUDF {
                 ColumnarValue::Array(text_arr),
                 ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
             ) => {
-                let re = build_regex(pattern, &flags)?;
+                let re = build_regex(pattern, flags)?;
                 let typed = text_arr.as_string::<i32>();
                 let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        match regexp_substr_with_regex(typed.value(i), &re, start, n, subexpr) {
-                            Some(s) => builder.append_value(s),
-                            None => builder.append_null(),
-                        }
-                    }
+                for text in typed {
+                    builder.append_option(
+                        text.and_then(|t| regexp_substr_with_regex(t, &re, start, n, subexpr)),
+                    );
                 }
                 Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
             }
@@ -170,48 +165,38 @@ impl ScalarUDFImpl for RegexpSubstrUDF {
                 ColumnarValue::Scalar(ScalarValue::Utf8(Some(text))),
                 ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
             ) => {
-                let re = build_regex(pattern, &flags)?;
+                let re = build_regex(pattern, flags)?;
                 let result = regexp_substr_with_regex(text, &re, start, n, subexpr);
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(result)))
+                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(
+                    result.map(str::to_owned),
+                )))
             }
-            _ => Err(DataFusionError::Internal(
-                "regexp_substr: unsupported argument combination".into(),
-            )),
+            _ => internal_err!("regexp_substr: unsupported argument combination"),
         }
     }
 }
 
 /// Find the Nth match (1-based) of `re` in `text` starting at the 1-based
 /// character position `start`. `subexpr` selects a capture group (0 = whole).
-fn regexp_substr_with_regex(
-    text: &str,
+fn regexp_substr_with_regex<'a>(
+    text: &'a str,
     re: &Regex,
     start: i32,
     n: i32,
     subexpr: Option<i32>,
-) -> Option<String> {
+) -> Option<&'a str> {
     if start < 1 || n < 1 {
         return None;
     }
     let off = char_offset(text, (start as usize) - 1)?; // None => start beyond char length
-    let search_text = &text[off..];
-    let mut count = 0i32;
-    for mat in re.find_iter(search_text) {
-        count += 1;
-        if count == n {
-            if let Some(sub) = subexpr {
-                if sub == 0 {
-                    return Some(mat.as_str().to_string());
-                }
-                if let Some(caps) = re.captures(mat.as_str()) {
-                    return caps.get(sub as usize).map(|m| m.as_str().to_string());
-                }
-                return None;
-            }
-            return Some(mat.as_str().to_string());
-        }
+    let mat = re.find_iter(&text[off..]).nth(n as usize - 1)?;
+    match subexpr {
+        None | Some(0) => Some(mat.as_str()),
+        Some(sub) => re
+            .captures(mat.as_str())?
+            .get(sub as usize)
+            .map(|m| m.as_str()),
     }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -255,10 +240,7 @@ impl ScalarUDFImpl for RegexpSplitToArrayUDF {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let flags: String = match args.args.get(2) {
-            Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(f)))) => f.clone(),
-            _ => String::new(),
-        };
+        let flags = scalar_str(&args.args, 2).unwrap_or("");
 
         match (&args.args[0], &args.args[1]) {
             (ColumnarValue::Scalar(ScalarValue::Utf8(None)), _)
@@ -274,15 +256,18 @@ impl ScalarUDFImpl for RegexpSplitToArrayUDF {
                 ColumnarValue::Array(text_arr),
                 ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
             ) => {
-                let re = build_regex(pattern, &flags)?;
+                let re = build_regex(pattern, flags)?;
                 let typed = text_arr.as_string::<i32>();
-                let mut list = ListBuilder::new(StringBuilder::new());
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
+                let mut list = ListBuilder::with_capacity(
+                    StringBuilder::with_capacity(typed.len(), typed.value_data().len()),
+                    typed.len(),
+                );
+                for text in typed {
+                    let Some(text) = text else {
                         list.append_null();
                         continue;
-                    }
-                    for part in re.split(typed.value(i)) {
+                    };
+                    for part in re.split(text) {
                         list.values().append_value(part);
                     }
                     list.append(true);
@@ -293,7 +278,7 @@ impl ScalarUDFImpl for RegexpSplitToArrayUDF {
                 ColumnarValue::Scalar(ScalarValue::Utf8(Some(text))),
                 ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
             ) => {
-                let re = build_regex(pattern, &flags)?;
+                let re = build_regex(pattern, flags)?;
                 let parts: Vec<ScalarValue> = re
                     .split(text)
                     .map(|s| ScalarValue::Utf8(Some(s.to_string())))
@@ -301,9 +286,7 @@ impl ScalarUDFImpl for RegexpSplitToArrayUDF {
                 let arr = ScalarValue::new_list(&parts, &DataType::Utf8, true);
                 Ok(ColumnarValue::Scalar(ScalarValue::List(arr)))
             }
-            _ => Err(DataFusionError::Internal(
-                "regexp_split_to_array: unsupported argument combination".into(),
-            )),
+            _ => internal_err!("regexp_split_to_array: unsupported argument combination"),
         }
     }
 }

@@ -27,116 +27,40 @@
 //!   outside the LATIN1 range (U+0080–U+00FF) map to a space, matching
 //!   Postgres' unmapped-character behavior.
 
-use std::sync::Arc;
-
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
+use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
-};
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 
-// ---------------------------------------------------------------------------
-// pg_client_encoding() → text
-// ---------------------------------------------------------------------------
+use super::{map_utf8, simple_udf};
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct PgClientEncodingUDF {
-    signature: Signature,
-}
+simple_udf!(
+    /// PostgreSQL `pg_client_encoding()`.
+    PgClientEncodingUDF,
+    create_pg_client_encoding_udf,
+    "pg_client_encoding",
+    signature = Signature::exact(vec![], Volatility::Stable),
+    returns = DataType::Utf8,
+    invoke = |_| Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
+        "UTF8".to_string()
+    )))),
+);
 
-impl Default for PgClientEncodingUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::exact(vec![], Volatility::Stable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for PgClientEncodingUDF {
-    fn name(&self) -> &str {
-        "pg_client_encoding"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
-            "UTF8".to_string(),
-        ))))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// to_ascii(text [, encoding]) → text
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct ToAsciiUDF {
-    signature: Signature,
-}
-
-impl Default for ToAsciiUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::Exact(vec![DataType::Utf8]),
-                    TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
-                ],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for ToAsciiUDF {
-    fn name(&self) -> &str {
-        "to_ascii"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let typed = arr.as_string::<i32>();
-                let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        builder.append_value(to_ascii_str(typed.value(i)));
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Utf8(Some(to_ascii_str(s))),
-            )),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-            }
-            _ => Err(DataFusionError::Internal(
-                "to_ascii: unexpected argument type".into(),
-            )),
-        }
-    }
-}
+simple_udf!(
+    /// PostgreSQL `to_ascii(text [, encoding])`.
+    ToAsciiUDF,
+    create_to_ascii_udf,
+    "to_ascii",
+    signature = Signature::one_of(
+        vec![
+            TypeSignature::Exact(vec![DataType::Utf8]),
+            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
+        ],
+        Volatility::Immutable,
+    ),
+    returns = DataType::Utf8,
+    invoke = |args| map_utf8::<_, StringArray>(&args[..1], |v| Ok(v.map(to_ascii_str))),
+);
 
 /// Transliterate a string to ASCII using Postgres' LATIN1 table: ASCII
 /// passes through, U+0080–U+00FF map through `LATIN1_TO_ASCII`, and every
@@ -147,7 +71,7 @@ fn to_ascii_str(s: &str) -> String {
         let u = c as u32;
         if u < 0x80 {
             out.push(c);
-        } else if (0x80..=0xFF).contains(&u) {
+        } else if u <= 0xFF {
             // Index into the table (u - 0x80); unmapped entries are ' '.
             out.push(LATIN1_TO_ASCII[(u - 0x80) as usize]);
         } else {
@@ -188,17 +112,10 @@ const LATIN1_TO_ASCII: [char; 128] = [
     'o', 'u', 'u', 'u', 'u', 'y', 't', 'y',
 ];
 
-pub fn create_pg_client_encoding_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(PgClientEncodingUDF::default())
-}
-
-pub fn create_to_ascii_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(ToAsciiUDF::default())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{Array, AsArray};
     use datafusion::prelude::SessionContext;
 
     async fn run_str(ctx: &SessionContext, sql: &str) -> Option<String> {

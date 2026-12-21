@@ -15,7 +15,6 @@
 //! PostgreSQL built-ins in this category and their implementation status.
 
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::ScalarUDF;
 
 pub mod age;
 mod interval;
@@ -28,17 +27,13 @@ pub mod justify_interval;
 ///
 /// Returns the number of UDFs that were registered.
 pub fn register(registry: &mut dyn FunctionRegistry) -> usize {
-    let udfs: Vec<ScalarUDF> = vec![
-        age::create_age_udf(),
-        justify_days::create_justify_days_udf(),
-        justify_hours::create_justify_hours_udf(),
-        justify_interval::create_justify_interval_udf(),
-    ];
-
-    let mut count = 0;
-    for udf in udfs {
-        let _ = registry.register_udf(udf.into());
-        count += 1;
-    }
-    count
+    crate::register_udfs(
+        registry,
+        [
+            age::create_age_udf(),
+            justify_days::create_justify_days_udf(),
+            justify_hours::create_justify_hours_udf(),
+            justify_interval::create_justify_interval_udf(),
+        ],
+    )
 }

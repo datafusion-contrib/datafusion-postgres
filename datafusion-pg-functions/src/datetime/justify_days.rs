@@ -29,77 +29,22 @@
 //! - **Overflow:** like PostgreSQL, a month field that overflows `i32` is an
 //!   error (`interval out of range`), which fails the query.
 
-use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
-use datafusion::common::{Result, exec_err};
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-};
+use datafusion::arrow::datatypes::IntervalMonthDayNano;
+use datafusion::common::Result;
+use datafusion::logical_expr::ScalarUDF;
 
-use super::interval::{
-    DAYS_PER_MONTH, OUT_OF_RANGE, map_interval_array, single_interval_signature,
-};
+use super::interval::{DAYS_PER_MONTH, days_to_months, interval_map_udf};
 
 /// Create the PostgreSQL `justify_days(interval)` UDF.
 pub fn create_justify_days_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(JustifyDaysUDF::default())
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct JustifyDaysUDF {
-    signature: Signature,
-}
-
-impl Default for JustifyDaysUDF {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl JustifyDaysUDF {
-    pub fn new() -> Self {
-        Self {
-            signature: single_interval_signature(),
-        }
-    }
-}
-
-impl ScalarUDFImpl for JustifyDaysUDF {
-    fn name(&self) -> &str {
-        "justify_days"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Interval(IntervalUnit::MonthDayNano))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let args = ColumnarValue::values_to_arrays(&args.args)?;
-        if args.len() != 1 {
-            return exec_err!("justify_days requires 1 argument, got {}", args.len());
-        }
-        Ok(ColumnarValue::Array(justify_days_array(&args[0])?))
-    }
-}
-
-/// Apply `justify_days` to every element of an interval array.
-fn justify_days_array(input: &ArrayRef) -> Result<ArrayRef> {
-    map_interval_array("justify_days", input, justify_days)
-}
+interval_map_udf!(JustifyDaysUDF, "justify_days", justify_days);
 
 /// Core of PostgreSQL's `interval_justify_days`, on Arrow interval fields.
 fn justify_days(months: i32, days: i32, nanos: i64) -> Result<IntervalMonthDayNano> {
-    // Rust's `/` truncates toward zero, matching C integer division.
-    let whole_months = days / DAYS_PER_MONTH;
-    let mut days = days - whole_months * DAYS_PER_MONTH;
-    let mut months = match months.checked_add(whole_months) {
-        Some(m) => m,
-        None => return exec_err!("{OUT_OF_RANGE}"),
-    };
+    let (mut months, mut days) = days_to_months(months, days)?;
 
     // Borrow one month so that the month and day fields share a sign. This
     // moves `months` toward zero, so it cannot overflow.
@@ -122,19 +67,15 @@ mod tests {
     use datafusion::arrow::array::{
         Array, AsArray, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
     };
-    use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNanoType};
+    use datafusion::arrow::datatypes::{
+        DataType, IntervalDayTime, IntervalMonthDayNanoType, IntervalUnit,
+    };
     use datafusion::prelude::SessionContext;
 
-    const NANOS_PER_MICRO: i64 = 1_000;
-    const NANOS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
+    use datafusion::arrow::array::ArrayRef;
 
-    fn mdn(months: i32, days: i32, nanos: i64) -> IntervalMonthDayNano {
-        IntervalMonthDayNano::new(months, days, nanos)
-    }
-
-    fn hours(h: i64) -> i64 {
-        h * NANOS_PER_HOUR
-    }
+    use crate::datetime::interval::test_util::*;
+    use crate::datetime::interval::{OUT_OF_RANGE, map_interval_array};
 
     /// Expected values were recorded from PostgreSQL 16.15.
     #[test]
@@ -267,7 +208,7 @@ mod tests {
             None,
             Some(mdn(1, -1, hours(5))),
         ]));
-        let out = justify_days_array(&input).unwrap();
+        let out = map_interval_array(&input, justify_days).unwrap();
         let out = out.as_primitive::<IntervalMonthDayNanoType>();
         assert_eq!(out.len(), 3);
         assert_eq!(out.value(0), mdn(1, 1, 0));
@@ -280,7 +221,7 @@ mod tests {
         let input: ArrayRef = Arc::new(IntervalMonthDayNanoArray::from(Vec::<
             Option<IntervalMonthDayNano>,
         >::new()));
-        let out = justify_days_array(&input).unwrap();
+        let out = map_interval_array(&input, justify_days).unwrap();
         assert_eq!(out.len(), 0);
         assert_eq!(
             out.data_type(),
@@ -294,7 +235,7 @@ mod tests {
             Some(IntervalDayTime::new(65, 3_600_000)),
             None,
         ]));
-        let out = justify_days_array(&input).unwrap();
+        let out = map_interval_array(&coerced(&input), justify_days).unwrap();
         let out = out.as_primitive::<IntervalMonthDayNanoType>();
         assert_eq!(out.value(0), mdn(2, 5, hours(1)));
         assert!(out.is_null(1));
@@ -303,7 +244,7 @@ mod tests {
     #[test]
     fn year_month_input_is_unchanged() {
         let input: ArrayRef = Arc::new(IntervalYearMonthArray::from(vec![Some(-14), None]));
-        let out = justify_days_array(&input).unwrap();
+        let out = map_interval_array(&coerced(&input), justify_days).unwrap();
         let out = out.as_primitive::<IntervalMonthDayNanoType>();
         assert_eq!(out.value(0), mdn(-14, 0, 0));
         assert!(out.is_null(1));

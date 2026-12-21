@@ -73,7 +73,7 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
-use super::interval::OUT_OF_RANGE;
+use super::interval::{NANOS_PER_DAY, OUT_OF_RANGE};
 
 /// Nanoseconds in one second.
 const NANOS_PER_SEC: i64 = 1_000_000_000;
@@ -208,13 +208,8 @@ fn moments(input: &ArrayRef) -> Result<Vec<Option<Moment>>> {
             .as_primitive::<Date32Type>()
             .iter()
             .map(|v| {
-                v.map(|d| {
-                    moment(
-                        date32_to_datetime(d),
-                        d as i128 * 86_400 * NANOS_PER_SEC as i128,
-                    )
-                })
-                .transpose()
+                v.map(|d| moment(date32_to_datetime(d), d as i128 * NANOS_PER_DAY as i128))
+                    .transpose()
             })
             .collect(),
         DataType::Date64 => input
@@ -257,9 +252,10 @@ where
         .iter()
         .map(|v| {
             v.map(|v| {
-                let local = match tz {
-                    Some(tz) => as_datetime_with_timezone::<T>(v, tz).map(|t| t.naive_local()),
-                    None => as_datetime::<T>(v),
+                let local = if let Some(tz) = tz {
+                    as_datetime_with_timezone::<T>(v, tz).map(|t| t.naive_local())
+                } else {
+                    as_datetime::<T>(v)
                 };
                 moment(local, v as i128 * nanos_per_unit as i128)
             })
@@ -269,21 +265,10 @@ where
 }
 
 fn moment(local: Option<NaiveDateTime>, instant: i128) -> Result<Moment> {
-    match local {
-        Some(local) => Ok(Moment { local, instant }),
-        None => exec_err!("{TIMESTAMP_OUT_OF_RANGE}"),
-    }
-}
-
-/// Days in `month` (1-12) of `year`, proleptic Gregorian, like PostgreSQL's
-/// `day_tab[isleap(year)][month - 1]`.
-fn days_in_month(year: i32, month: u32) -> i64 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 31,
-    }
+    let Some(local) = local else {
+        return exec_err!("{TIMESTAMP_OUT_OF_RANGE}");
+    };
+    Ok(Moment { local, instant })
 }
 
 /// Core of PostgreSQL's `timestamp_age`: `end - start` as years, months,
@@ -291,33 +276,17 @@ fn days_in_month(year: i32, month: u32) -> i64 {
 fn age(end: Moment, start: Moment) -> Result<IntervalMonthDayNano> {
     let (t1, t2) = (end.local, start.local);
 
-    // 1. The symbolic, field-by-field difference.
-    let mut nanos = t1.nanosecond() as i64 - t2.nanosecond() as i64;
-    let mut secs = t1.second() as i64 - t2.second() as i64;
-    let mut mins = t1.minute() as i64 - t2.minute() as i64;
-    let mut hours = t1.hour() as i64 - t2.hour() as i64;
-    let mut days = t1.day() as i64 - t2.day() as i64;
-    let mut months = t1.month() as i64 - t2.month() as i64;
-    let mut years = t1.year() as i64 - t2.year() as i64;
-
-    // 2. Work on a non-negative difference.
+    // 1. The symbolic, field-by-field difference, and 2. negated when `end`
+    // is earlier, to work on a non-negative difference.
     let negative = end.instant < start.instant;
-    let flip = |fields: [&mut i64; 7]| {
-        for f in fields {
-            *f = -*f;
-        }
-    };
-    if negative {
-        flip([
-            &mut nanos,
-            &mut secs,
-            &mut mins,
-            &mut hours,
-            &mut days,
-            &mut months,
-            &mut years,
-        ]);
-    }
+    let sign = if negative { -1 } else { 1 };
+    let mut nanos = sign * (t1.nanosecond() as i64 - t2.nanosecond() as i64);
+    let mut secs = sign * (t1.second() as i64 - t2.second() as i64);
+    let mut mins = sign * (t1.minute() as i64 - t2.minute() as i64);
+    let mut hours = sign * (t1.hour() as i64 - t2.hour() as i64);
+    let mut days = sign * (t1.day() as i64 - t2.day() as i64);
+    let mut months = sign * (t1.month() as i64 - t2.month() as i64);
+    let mut years = sign * (t1.year() as i64 - t2.year() as i64);
 
     // 3. Borrow into negative fields from the next larger one.
     while nanos < 0 {
@@ -337,7 +306,8 @@ fn age(end: Moment, start: Moment) -> Result<IntervalMonthDayNano> {
         days -= 1;
     }
     let earlier = if negative { t1 } else { t2 };
-    let month_days = days_in_month(earlier.year(), earlier.month());
+    // Proleptic Gregorian, like PostgreSQL's `day_tab[isleap(year)][month - 1]`.
+    let month_days = i64::from(earlier.num_days_in_month());
     while days < 0 {
         days += month_days;
         months -= 1;
@@ -348,25 +318,14 @@ fn age(end: Moment, start: Moment) -> Result<IntervalMonthDayNano> {
     }
 
     // 4. Restore the sign and combine.
-    if negative {
-        flip([
-            &mut nanos,
-            &mut secs,
-            &mut mins,
-            &mut hours,
-            &mut days,
-            &mut months,
-            &mut years,
-        ]);
-    }
-    let months = years
+    let months = (sign * years)
         .checked_mul(12)
-        .and_then(|m| m.checked_add(months))
+        .and_then(|m| m.checked_add(sign * months))
         .and_then(|m| i32::try_from(m).ok());
-    let (Some(months), Ok(days)) = (months, i32::try_from(days)) else {
+    let (Some(months), Ok(days)) = (months, i32::try_from(sign * days)) else {
         return exec_err!("{OUT_OF_RANGE}");
     };
-    let time = ((hours * 60 + mins) * 60 + secs) * NANOS_PER_SEC + nanos;
+    let time = sign * (((hours * 60 + mins) * 60 + secs) * NANOS_PER_SEC + nanos);
     Ok(IntervalMonthDayNano::new(months, days, time))
 }
 
@@ -378,11 +337,7 @@ mod tests {
     };
     use datafusion::prelude::SessionContext;
 
-    const NANOS_PER_HOUR: i64 = 3_600 * NANOS_PER_SEC;
-
-    fn mdn(months: i32, days: i32, nanos: i64) -> IntervalMonthDayNano {
-        IntervalMonthDayNano::new(months, days, nanos)
-    }
+    use crate::datetime::interval::test_util::{NANOS_PER_HOUR, mdn};
 
     /// A timestamp without a time zone, from `YYYY-MM-DD HH:MM:SS[.f]`.
     fn ts(s: &str) -> Moment {
@@ -555,16 +510,6 @@ mod tests {
         let zero: ArrayRef = Arc::new(TimestampSecondArray::from(vec![0]));
         let err = age_arrays(&far, &zero).unwrap_err();
         assert!(err.to_string().contains(TIMESTAMP_OUT_OF_RANGE), "{err}");
-    }
-
-    #[test]
-    fn days_in_month_matches_postgres_day_tab() {
-        assert_eq!(days_in_month(2024, 2), 29);
-        assert_eq!(days_in_month(2023, 2), 28);
-        assert_eq!(days_in_month(1900, 2), 28);
-        assert_eq!(days_in_month(2000, 2), 29);
-        assert_eq!(days_in_month(2024, 4), 30);
-        assert_eq!(days_in_month(2024, 12), 31);
     }
 
     async fn query_one(sql: &str) -> ArrayRef {
