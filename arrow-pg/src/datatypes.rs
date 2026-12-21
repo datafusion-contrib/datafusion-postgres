@@ -19,7 +19,22 @@ use crate::row_encoder::RowEncoder;
 #[cfg(feature = "datafusion")]
 pub mod df;
 
+/// The element field of any Arrow list type.
+pub(crate) fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
+    match data_type {
+        DataType::List(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => Some(field),
+        _ => None,
+    }
+}
+
 pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
+    if let Some(field) = list_element_field(arrow_type) {
+        return list_pg_type(field);
+    }
     let datatype = match arrow_type {
         DataType::Null => Type::UNKNOWN,
         DataType::Boolean => Type::BOOL,
@@ -44,54 +59,8 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
         | DataType::BinaryView => Type::BYTEA,
         DataType::Float16 | DataType::Float32 => Type::FLOAT4,
         DataType::Float64 => Type::FLOAT8,
-        DataType::Decimal128(_, _) => Type::NUMERIC,
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => Type::NUMERIC,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Type::TEXT,
-        DataType::List(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::LargeList(field)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field) => match field.data_type() {
-            // Align with PostgreSQL: an array literal without type
-            // information such as `ARRAY[NULL]` has a `Null` element type and
-            // is reported as `text[]` by postgres.
-            DataType::Null => Type::TEXT_ARRAY,
-            DataType::Boolean => Type::BOOL_ARRAY,
-            DataType::Int8 => Type::INT2_ARRAY,
-            DataType::Int16 | DataType::UInt8 => Type::INT2_ARRAY,
-            DataType::Int32 | DataType::UInt16 => Type::INT4_ARRAY,
-            DataType::Int64 | DataType::UInt32 => Type::INT8_ARRAY,
-            DataType::UInt64 | DataType::Decimal128(_, _) => Type::NUMERIC_ARRAY,
-            DataType::Timestamp(_, tz) => {
-                if tz.is_some() {
-                    Type::TIMESTAMPTZ_ARRAY
-                } else {
-                    Type::TIMESTAMP_ARRAY
-                }
-            }
-            DataType::Time32(_) | DataType::Time64(_) => Type::TIME_ARRAY,
-            DataType::Date32 | DataType::Date64 => Type::DATE_ARRAY,
-            DataType::Interval(_) | DataType::Duration(_) => Type::INTERVAL_ARRAY,
-            DataType::FixedSizeBinary(_)
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView => Type::BYTEA_ARRAY,
-            DataType::Float16 | DataType::Float32 => Type::FLOAT4_ARRAY,
-            DataType::Float64 => Type::FLOAT8_ARRAY,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Type::TEXT_ARRAY,
-            DataType::Struct(_) => Type::new(
-                Type::RECORD_ARRAY.name().into(),
-                Type::RECORD_ARRAY.oid(),
-                Kind::Array(field_into_pg_type(field)?),
-                Type::RECORD_ARRAY.schema().into(),
-            ),
-            list_type => {
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
-                    "XX000".to_owned(),
-                    format!("Unsupported List Datatype {list_type}"),
-                ))));
-            }
-        },
         DataType::Dictionary(_, value_type) => into_pg_type(value_type.as_ref())?,
         DataType::Struct(fields) => {
             let name: String = fields
@@ -300,6 +269,54 @@ pub fn is_pg_char_field(field: &Field) -> bool {
     field.metadata().get(PG_CHAR_KEY).is_some()
 }
 
+/// The Postgres array type of a list with the given element field.
+fn list_pg_type(element: &Arc<Field>) -> PgWireResult<Type> {
+    if let Some(array_type) = array_pg_type(&field_into_pg_type(element)?) {
+        return Ok(array_type);
+    }
+    // Element types without an array type in `array_pg_type` (e.g. oid aliases
+    // or `"char"`) are encoded through their physical Arrow type.
+    array_pg_type(&into_pg_type(element.data_type())?).ok_or_else(|| {
+        PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_owned(),
+            "XX000".to_owned(),
+            format!("Unsupported List Datatype {}", element.data_type()),
+        )))
+    })
+}
+
+/// The Postgres array type whose elements have the given type.
+fn array_pg_type(element: &Type) -> Option<Type> {
+    Some(match *element {
+        // Align with PostgreSQL: an array literal without type information
+        // such as `ARRAY[NULL]` has a `Null` element type and is reported as
+        // `text[]` by postgres.
+        Type::UNKNOWN | Type::TEXT => Type::TEXT_ARRAY,
+        Type::BOOL => Type::BOOL_ARRAY,
+        Type::INT2 => Type::INT2_ARRAY,
+        Type::INT4 => Type::INT4_ARRAY,
+        Type::INT8 => Type::INT8_ARRAY,
+        Type::NUMERIC => Type::NUMERIC_ARRAY,
+        Type::FLOAT4 => Type::FLOAT4_ARRAY,
+        Type::FLOAT8 => Type::FLOAT8_ARRAY,
+        Type::TIMESTAMP => Type::TIMESTAMP_ARRAY,
+        Type::TIMESTAMPTZ => Type::TIMESTAMPTZ_ARRAY,
+        Type::TIME => Type::TIME_ARRAY,
+        Type::DATE => Type::DATE_ARRAY,
+        Type::INTERVAL => Type::INTERVAL_ARRAY,
+        Type::BYTEA => Type::BYTEA_ARRAY,
+        Type::JSON => Type::JSON_ARRAY,
+        Type::UUID => Type::UUID_ARRAY,
+        _ if matches!(element.kind(), Kind::Composite(_)) => Type::new(
+            Type::RECORD_ARRAY.name().into(),
+            Type::RECORD_ARRAY.oid(),
+            Kind::Array(element.clone()),
+            Type::RECORD_ARRAY.schema().into(),
+        ),
+        _ => return None,
+    })
+}
+
 pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
     // A `pg.oid_alias`-tagged Int32 field is reported as its Postgres alias
     // type (regtype -> OID 2206, regclass -> OID 2205, ...) instead of the
@@ -414,6 +431,37 @@ mod tests {
         // information and is reported as `text[]`.
         let ty = DataType::List(Arc::new(Field::new_list_field(DataType::Null, true)));
         assert_eq!(into_pg_type(&ty).unwrap(), Type::TEXT_ARRAY);
+    }
+
+    #[test]
+    fn oid_alias_list_elements_keep_physical_array_type() {
+        let ty = DataType::List(oid_alias_field("regtype"));
+        assert_eq!(into_pg_type(&ty).unwrap(), Type::INT4_ARRAY);
+    }
+
+    #[test]
+    fn struct_list_is_record_array() {
+        let element = Arc::new(Field::new_list_field(
+            DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+            true,
+        ));
+        let ty = into_pg_type(&DataType::List(element.clone())).unwrap();
+        assert_eq!(ty.oid(), Type::RECORD_ARRAY.oid());
+        assert_eq!(
+            ty.kind(),
+            &Kind::Array(field_into_pg_type(&element).unwrap())
+        );
+    }
+
+    #[test]
+    fn dictionary_and_nested_list_elements() {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        assert_eq!(
+            into_pg_type(&DataType::new_list(dictionary, true)).unwrap(),
+            Type::TEXT_ARRAY
+        );
+        let nested = DataType::new_list(DataType::new_list(DataType::Int32, true), true);
+        assert!(into_pg_type(&nested).is_err());
     }
 
     #[test]
