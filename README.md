@@ -92,6 +92,13 @@ would change a prepared result's wire type (`timestamp` versus `timestamptz`),
 the extended protocol returns `0A000`; prepare the query again to get the new
 result type.
 
+As in Postgres, a `TimeZone` startup parameter is a session setting: clients
+that send one (JDBC sends their default zone) get their connections in that
+zone, reported back in a `TimeZone` `ParameterStatus` before `ReadyForQuery`,
+and `RESET timezone` returns to it. An unknown zone is ignored with a warning.
+Other connections, and clients that send none, run in the template's
+`datafusion.execution.time_zone`.
+
 ### The CLI `datafusion-postgres-cli`
 
 Command-line tool to serve JSON/CSV/Arrow/Parquet/Avro files as

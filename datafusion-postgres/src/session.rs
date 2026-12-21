@@ -22,8 +22,10 @@
 //!
 //! The session is kept in pgwire's [`SessionExtensions`], which needs no
 //! bookkeeping of its own: it is created lazily and dropped with the
-//! connection.
+//! connection. A `TimeZone` startup parameter (JDBC sends one) is applied to
+//! the new session, as Postgres treats startup parameters as session settings.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
@@ -32,7 +34,11 @@ use datafusion::error::Result as DfResult;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{Expr, LogicalPlan, Statement};
 use datafusion::prelude::{DataFrame, SessionContext};
+use log::warn;
 use pgwire::api::ClientInfo;
+use pgwire::error::PgWireResult;
+
+use crate::hooks::set_show::set_session_timezone;
 
 /// The entry stored in a connection's session extensions.
 struct ConnectionSession(Arc<SessionContext>);
@@ -50,15 +56,61 @@ pub(crate) fn new_connection_session(template: &SessionContext) -> SessionContex
 }
 
 /// The `SessionContext` of `client`, created from `template` on first use.
-pub(crate) fn session_for(
+///
+/// Like Postgres, which treats startup parameters as session settings, a
+/// `TimeZone` sent at startup (as JDBC does) becomes the connection's initial
+/// time zone. The value goes through DataFusion's own `SET`, so an unknown
+/// zone is rejected there and leaves the connection on the template's zone.
+///
+/// Deliberately not an `async fn`: `client` is only read here, eagerly, and
+/// the returned future must not hold a `&dyn ClientInfo` across its `await`
+/// (it is not `Send`) for the handler futures that await it to stay `Send`.
+pub(crate) fn session_for<'a>(
+    template: &'a SessionContext,
+    client: &'a dyn ClientInfo,
+) -> impl Future<Output = PgWireResult<Arc<SessionContext>>> + Send + 'a {
+    let (session, startup_zone) = session_and_startup_timezone(template, client);
+    apply_startup_timezone(session, startup_zone)
+}
+
+async fn apply_startup_timezone(
+    session: Arc<SessionContext>,
+    startup_zone: Option<String>,
+) -> PgWireResult<Arc<SessionContext>> {
+    if let Some(zone) = startup_zone
+        && let Err(e) = set_session_timezone(&session, &zone).await
+    {
+        warn!("Ignoring startup TimeZone {zone:?}: {e}");
+    }
+    Ok(session)
+}
+
+/// The connection's session, created from `template` on first use, and the
+/// `TimeZone` its client sent at startup when the session was just created.
+fn session_and_startup_timezone(
     template: &SessionContext,
     client: &dyn ClientInfo,
-) -> Arc<SessionContext> {
-    client
+) -> (Arc<SessionContext>, Option<String>) {
+    if let Some(existing) = client.session_extensions().get::<ConnectionSession>() {
+        return (existing.0.clone(), None);
+    }
+    let session = client
         .session_extensions()
         .get_or_insert_with(|| ConnectionSession(Arc::new(new_connection_session(template))))
         .0
-        .clone()
+        .clone();
+    (session, startup_timezone(client).map(str::to_owned))
+}
+
+/// The `TimeZone` a client sent in its startup message, under any spelling of
+/// the key: pgwire stores startup parameters verbatim and JDBC writes
+/// `TimeZone`.
+pub(crate) fn startup_timezone(client: &dyn ClientInfo) -> Option<&str> {
+    client
+        .metadata()
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("timezone"))
+        .map(|(_, value)| value.as_str())
 }
 
 /// DataFusion embeds configured UDF instances in logical plans. A view is
@@ -203,20 +255,64 @@ mod tests {
     ) -> (Arc<SessionContext>, Arc<SessionContext>) {
         let alice = MockClient::new();
         let bob = MockClient::new();
-        (session_for(template, &alice), session_for(template, &bob))
+        (
+            session_for(template, &alice).await.unwrap(),
+            session_for(template, &bob).await.unwrap(),
+        )
     }
 
-    #[test]
-    fn session_is_stable_per_connection_and_distinct_across_connections() {
+    #[tokio::test]
+    async fn session_is_stable_per_connection_and_distinct_across_connections() {
         let template = SessionContext::new();
         let alice = MockClient::new();
         let bob = MockClient::new();
 
-        let a1 = session_for(&template, &alice);
-        let a2 = session_for(&template, &alice);
+        let a1 = session_for(&template, &alice).await.unwrap();
+        let a2 = session_for(&template, &alice).await.unwrap();
         assert!(Arc::ptr_eq(&a1, &a2), "a connection keeps its session");
-        let b = session_for(&template, &bob);
+        let b = session_for(&template, &bob).await.unwrap();
         assert!(!Arc::ptr_eq(&a1, &b), "connections do not share a session");
+    }
+
+    /// A client that sent `TimeZone` at startup, as JDBC does.
+    fn client_with_startup_timezone(zone: &str) -> MockClient {
+        let mut client = MockClient::new();
+        client
+            .metadata_mut()
+            .insert("TimeZone".to_string(), zone.to_string());
+        client
+    }
+
+    #[tokio::test]
+    async fn startup_time_zone_is_applied_to_the_connection_only() {
+        let template = SessionContext::new();
+        let jdbc = client_with_startup_timezone("Asia/Shanghai");
+        let plain = MockClient::new();
+
+        let session = session_for(&template, &jdbc).await.unwrap();
+        assert_eq!(
+            now_type(&session).await,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("Asia/Shanghai".into()))
+        );
+        assert_eq!(time_zone(&session).as_deref(), Some("Asia/Shanghai"));
+        assert_eq!(
+            now_type(&session_for(&template, &plain).await.unwrap()).await,
+            DataType::Timestamp(TimeUnit::Nanosecond, None)
+        );
+        assert_eq!(time_zone(&template), None, "the template is left alone");
+    }
+
+    #[tokio::test]
+    async fn unknown_startup_time_zone_is_ignored() {
+        let template = SessionContext::new();
+        let client = client_with_startup_timezone("Mars/Olympus_Mons");
+
+        let session = session_for(&template, &client).await.unwrap();
+        assert_eq!(time_zone(&session), None);
+        assert_eq!(
+            now_type(&session).await,
+            DataType::Timestamp(TimeUnit::Nanosecond, None)
+        );
     }
 
     #[tokio::test]

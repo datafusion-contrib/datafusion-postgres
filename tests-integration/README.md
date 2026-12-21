@@ -40,6 +40,7 @@ This directory contains comprehensive integration tests for the DataFusion Postg
 ### 6. Per-connection Sessions (`test_sessions.py`)
 - **Private session state** - `SET` and `PREPARE` only affect the connection that ran them
 - **Shared catalog** - Tables created or written through one connection are visible to others
+- **Startup `TimeZone`** - A zone sent at startup (as JDBC does, via a raw client here since libpq rejects it) is reported and applied to that connection
 
 ## Key Features Tested
 
