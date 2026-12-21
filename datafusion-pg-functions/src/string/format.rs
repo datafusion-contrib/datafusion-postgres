@@ -25,6 +25,10 @@
 //! `sprintf` is an alias of `format` (it appears upstream after PG 18; the
 //! catalog lists it as 🚧 there, so exposing it early is harmless).
 
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{
@@ -63,10 +67,10 @@ fn pg_quote_literal_value(s: &str) -> String {
     out
 }
 
-fn format_spec(spec: char, val: Option<&String>) -> Result<String> {
+fn format_spec(spec: char, val: Option<&str>) -> Result<String> {
     match spec {
-        's' => Ok(val.map(String::as_str).unwrap_or("").to_string()),
-        'I' => Ok(pg_quote_ident(val.map(String::as_str).unwrap_or(""))),
+        's' => Ok(val.unwrap_or("").to_string()),
+        'I' => Ok(pg_quote_ident(val.unwrap_or(""))),
         'L' => match val {
             Some(s) => Ok(pg_quote_literal_value(s)),
             None => Ok("NULL".to_string()),
@@ -78,7 +82,7 @@ fn format_spec(spec: char, val: Option<&String>) -> Result<String> {
     }
 }
 
-fn pg_format(fmt: &str, args: &[Option<String>]) -> Result<String> {
+fn pg_format(fmt: &str, args: &[Option<&str>]) -> Result<String> {
     let mut out = String::with_capacity(fmt.len() * 2);
     let mut chars = fmt.chars().peekable();
     let mut auto_idx: usize = 0;
@@ -88,7 +92,7 @@ fn pg_format(fmt: &str, args: &[Option<String>]) -> Result<String> {
         () => {{
             let i = auto_idx;
             auto_idx += 1;
-            args.get(i).cloned()
+            args.get(i).copied()
         }};
     }
 
@@ -192,7 +196,7 @@ fn pg_format(fmt: &str, args: &[Option<String>]) -> Result<String> {
                 args.len()
             ))
         })?;
-        let formatted = format_spec(spec, val.as_ref())?;
+        let formatted = format_spec(spec, *val)?;
         match width {
             Some(w) if w > formatted.chars().count() => {
                 let pad = w - formatted.chars().count();
@@ -214,19 +218,23 @@ fn pg_format(fmt: &str, args: &[Option<String>]) -> Result<String> {
     Ok(out)
 }
 
-fn scalar_to_opt_string(sv: &ColumnarValue) -> Option<String> {
-    match sv {
-        ColumnarValue::Scalar(s) => match s {
-            ScalarValue::Utf8(v) | ScalarValue::LargeUtf8(v) => v.clone(),
-            ScalarValue::Int32(Some(v)) => Some(v.to_string()),
-            ScalarValue::Int64(Some(v)) => Some(v.to_string()),
-            ScalarValue::Float64(Some(v)) => Some(v.to_string()),
-            ScalarValue::Boolean(Some(v)) => Some(v.to_string()),
-            ScalarValue::Null => None,
-            other => Some(other.to_string().trim_end_matches(" NULL").to_string()),
-        },
-        _ => None,
+/// `a` as a Utf8 array. Non-text values are rendered with `ScalarValue`'s
+/// `Display`, not arrow's `cast`, which would print the float 1.0 as `1.0`
+/// where Postgres prints `1`.
+fn to_text_array(a: &ArrayRef) -> Result<ArrayRef> {
+    if matches!(
+        a.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+    ) {
+        return Ok(cast(a, &DataType::Utf8)?);
     }
+    let texts = (0..a.len())
+        .map(|i| {
+            let s = ScalarValue::try_from_array(a, i)?;
+            Ok((!s.is_null()).then(|| s.to_string()))
+        })
+        .collect::<Result<StringArray>>()?;
+    Ok(Arc::new(texts))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -251,31 +259,50 @@ impl ScalarUDFImpl for FormatUDF {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let Some(fmt_type) = arg_types.first() else {
+            return Err(DataFusionError::Plan(
+                "format: requires at least a format string argument".into(),
+            ));
+        };
+        if !matches!(
+            fmt_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+        ) {
+            return Err(DataFusionError::Plan(format!(
+                "format: first argument must be a text format string, got {fmt_type}"
+            )));
+        }
         Ok(DataType::Utf8)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if args.args.is_empty() {
-            return Err(DataFusionError::Execution(
-                "format: requires at least a format string argument".into(),
-            ));
+        let all_scalar = args
+            .args
+            .iter()
+            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let texts = ColumnarValue::values_to_arrays(&args.args)?
+            .iter()
+            .map(to_text_array)
+            .collect::<Result<Vec<_>>>()?;
+        let texts: Vec<&StringArray> = texts.iter().map(|t| t.as_string::<i32>()).collect();
+        let mut row_args = Vec::with_capacity(texts.len() - 1);
+        let result = (0..texts[0].len())
+            .map(|i| {
+                // A NULL format string yields NULL, as in Postgres.
+                if texts[0].is_null(i) {
+                    return Ok(None);
+                }
+                row_args.clear();
+                row_args.extend(texts[1..].iter().map(|t| t.is_valid(i).then(|| t.value(i))));
+                pg_format(texts[0].value(i), &row_args).map(Some)
+            })
+            .collect::<Result<StringArray>>()?;
+        if all_scalar {
+            ScalarValue::try_from_array(&result, 0).map(ColumnarValue::Scalar)
+        } else {
+            Ok(ColumnarValue::Array(Arc::new(result)))
         }
-        let fmt_str = match &args.args[0] {
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => s.clone(),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => {
-                return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
-            }
-            _ => {
-                return Err(DataFusionError::Internal(
-                    "format: first argument must be a text format string".into(),
-                ));
-            }
-        };
-        let fmt_args: Vec<Option<String>> =
-            args.args[1..].iter().map(scalar_to_opt_string).collect();
-        let result = pg_format(&fmt_str, &fmt_args)?;
-        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(result))))
     }
 }
 

@@ -205,6 +205,24 @@ SELECT format('[%*s]', 5, 'x')
 ----
 [    x]
 
+# Format string and arguments taken from columns; a NULL argument renders as
+# NULL with %L and a NULL format string yields NULL.
+query IT
+SELECT k, format(f, s, n)
+FROM (VALUES (1, '%s=%s', 'a', 1), (2, '%I: %L', 'B', NULL), (3, NULL, 'c', 3)) AS t(k, f, s, n)
+ORDER BY k
+----
+1 a=1
+2 "B": NULL
+3 NULL
+
+# Non-text arguments are rendered like Postgres' text output (float8 1.0 -> 1).
+query T
+SELECT format('%s|%s|%s', CAST(1.0 AS DOUBLE), x, CAST(2.5 AS DOUBLE))
+FROM (VALUES (CAST(1.0 AS DOUBLE))) AS t(x)
+----
+1|1|2.5
+
 # unistr bare \XXXX form (PG-verified)
 query T
 SELECT unistr('a\0062c')
