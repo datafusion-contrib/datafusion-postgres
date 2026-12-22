@@ -38,7 +38,7 @@ simple_udf!(
     QuoteLiteralUDF,
     create_quote_literal_udf,
     "quote_literal",
-    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    signature = Signature::string(1, Volatility::Immutable),
     returns = DataType::Utf8,
     invoke = |args| map_utf8::<_, StringArray>(args, |v| Ok(v.map(pg_quote_literal))),
 );
@@ -48,7 +48,7 @@ simple_udf!(
     QuoteNullableUDF,
     create_quote_nullable_udf,
     "quote_nullable",
-    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    signature = Signature::string(1, Volatility::Immutable),
     returns = DataType::Utf8,
     invoke = |args| {
         map_utf8::<_, StringArray>(args, |v| {

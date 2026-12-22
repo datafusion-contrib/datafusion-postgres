@@ -23,7 +23,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use datafusion::common::Result;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion::execution::FunctionRegistry;
 use datafusion::functions::utils::make_scalar_function;
 use datafusion::logical_expr::ColumnarValue;
@@ -67,8 +68,65 @@ pub fn register(registry: &mut dyn FunctionRegistry) -> usize {
     )
 }
 
-/// Apply `f` to every value of the first argument, a `Utf8` array or scalar,
-/// collecting the results into an `A` array. All-scalar input gives a scalar.
+/// The values of `arr`, an array of any Arrow string type.
+pub(crate) fn string_values(
+    arr: &dyn Array,
+) -> Result<Box<dyn Iterator<Item = Option<&str>> + '_>> {
+    Ok(match arr.data_type() {
+        DataType::Utf8 => Box::new(arr.as_string::<i32>().iter()),
+        DataType::LargeUtf8 => Box::new(arr.as_string::<i64>().iter()),
+        DataType::Utf8View => Box::new(arr.as_string_view().iter()),
+        other => return internal_err!("expected a string array, got {other}"),
+    })
+}
+
+/// The constant argument `i`, read with `get`, which gives `None` for a
+/// value of the wrong type: `None` when absent or NULL. A column is
+/// rejected, since the value is used for the whole batch.
+fn scalar_arg<'a, T>(
+    name: &str,
+    args: &'a [ColumnarValue],
+    i: usize,
+    get: impl FnOnce(&'a ScalarValue) -> Option<Option<T>>,
+) -> Result<Option<T>> {
+    match args.get(i) {
+        None => Ok(None),
+        Some(ColumnarValue::Scalar(v)) => {
+            let Some(v) = get(v) else {
+                return internal_err!(
+                    "{name}: unexpected type {} for argument {}",
+                    v.data_type(),
+                    i + 1
+                );
+            };
+            Ok(v)
+        }
+        Some(ColumnarValue::Array(_)) => {
+            exec_err!("{name}: argument {} must be a constant", i + 1)
+        }
+    }
+}
+
+/// The constant string argument `i`, see [`scalar_arg`].
+pub(crate) fn scalar_str<'a>(
+    name: &str,
+    args: &'a [ColumnarValue],
+    i: usize,
+) -> Result<Option<&'a str>> {
+    scalar_arg(name, args, i, ScalarValue::try_as_str)
+}
+
+/// The constant `Int64` argument `i`, see [`scalar_arg`].
+pub(crate) fn scalar_i64(name: &str, args: &[ColumnarValue], i: usize) -> Result<Option<i64>> {
+    scalar_arg(name, args, i, |v| match v {
+        ScalarValue::Int64(v) => Some(*v),
+        _ => None,
+    })
+}
+
+/// Apply `f` to every value of the first argument, a string array or scalar
+/// of any Arrow string type, collecting the results into an `A` array.
+/// All-scalar input gives a scalar.
 pub(crate) fn map_utf8<T, A>(
     args: &[ColumnarValue],
     f: impl Fn(Option<&str>) -> Result<Option<T>>,
@@ -78,11 +136,7 @@ where
 {
     make_scalar_function(
         |arrays: &[ArrayRef]| {
-            let out: A = arrays[0]
-                .as_string::<i32>()
-                .iter()
-                .map(&f)
-                .collect::<Result<_>>()?;
+            let out: A = string_values(&arrays[0])?.map(&f).collect::<Result<_>>()?;
             Ok(Arc::new(out) as ArrayRef)
         },
         vec![],

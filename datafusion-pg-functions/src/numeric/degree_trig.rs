@@ -31,8 +31,7 @@
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, exec_err};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
 use super::util::{float_binary, float_return_type, float_unary_udf};
@@ -112,13 +111,10 @@ impl Default for Atan2dUDF {
 
 impl Atan2dUDF {
     pub fn new() -> Self {
-        use DataType::*;
         Self {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::Exact(vec![Float64, Float64]),
-                    TypeSignature::Exact(vec![Float32, Float32]),
-                ],
+            signature: Signature::uniform(
+                2,
+                vec![DataType::Float64, DataType::Float32],
                 Volatility::Immutable,
             ),
         }
