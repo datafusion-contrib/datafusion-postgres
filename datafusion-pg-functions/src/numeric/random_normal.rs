@@ -14,22 +14,23 @@
 //!
 //! # Argument handling
 //!
-//! DataFusion UDFs do not currently model optional-with-default arguments
-//! directly, so we accept both the zero-arg form (`random_normal()`) and the
-//! explicit form (`random_normal(mean, stddev)`). The `mean`-only and
-//! `stddev`-only forms are not supported; require callers to pass both or
-//! neither.
+//! DataFusion UDFs do not model arguments with defaults, so the signature
+//! lists the `random_normal()`, `random_normal(mean)` and
+//! `random_normal(mean, stddev)` forms. Like Postgres' strict function, a
+//! NULL `mean` or `stddev` gives NULL.
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::Array;
-use datafusion::arrow::array::{ArrayRef, AsArray, Float64Builder};
+use datafusion::arrow::array::{AsArray, Float64Array};
 use datafusion::arrow::datatypes::{DataType, Float64Type};
-use datafusion::common::{Result, exec_err};
+use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 use rand::{RngExt, rng};
+
+use crate::coercion::float64_arg;
 
 /// Create the PostgreSQL `random_normal()` UDF.
 pub fn create_random_normal_udf() -> ScalarUDF {
@@ -49,17 +50,12 @@ impl Default for RandomNormalUDF {
 
 impl RandomNormalUDF {
     pub fn new() -> Self {
-        // Accept either `random_normal()` (zero args, defaults),
-        // `random_normal(mean, stddev)`, or any-arg variadic form.
         Self {
             signature: Signature::one_of(
                 vec![
-                    datafusion::logical_expr::TypeSignature::Nullary,
-                    datafusion::logical_expr::TypeSignature::Exact(vec![
-                        DataType::Float64,
-                        DataType::Float64,
-                    ]),
-                    datafusion::logical_expr::TypeSignature::VariadicAny,
+                    TypeSignature::Nullary,
+                    TypeSignature::Coercible(vec![float64_arg()]),
+                    TypeSignature::Coercible(vec![float64_arg(), float64_arg()]),
                 ],
                 Volatility::Volatile,
             ),
@@ -81,40 +77,30 @@ impl ScalarUDFImpl for RandomNormalUDF {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let num_rows = args.number_rows;
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let (mean, stddev): (f64, f64) = match arrays.len() {
-            0 => (0.0, 1.0),
-            2 => {
-                let m = first_f64(&arrays[0]).unwrap_or(0.0);
-                let s = first_f64(&arrays[1]).unwrap_or(1.0);
-                if s < 0.0 {
-                    return exec_err!("stddev must be non-negative, got {s}");
-                }
-                (m, s)
-            }
-            n => return exec_err!("random_normal expects 0 or 2 args, got {n}"),
-        };
-
-        // Result length is the batch size from the surrounding context. This
-        // matches DataFusion's own `random()` UDF, which uses `args.number_rows`
-        // so that `SELECT random() FROM generate_series(1, 100)` returns 100
+        // One sample per row, like DataFusion's own `random()`, so that
+        // `SELECT random_normal() FROM generate_series(1, 100)` returns 100
         // distinct samples rather than a single scalar.
-        let len = num_rows.max(1);
-        let mut out = Float64Builder::with_capacity(len);
+        let len = args.number_rows;
+        let param = |i: usize, default: f64| {
+            let default = ColumnarValue::Scalar(ScalarValue::Float64(Some(default)));
+            args.args.get(i).unwrap_or(&default).to_array(len)
+        };
+        let (mean, stddev) = (param(0, 0.0)?, param(1, 1.0)?);
         let mut rng = rng();
-        for _ in 0..len {
-            out.append_value(mean + stddev * box_muller(&mut rng));
-        }
-        Ok(ColumnarValue::Array(Arc::new(out.finish())))
+        let out = (mean.as_primitive::<Float64Type>().iter())
+            .zip(stddev.as_primitive::<Float64Type>())
+            .map(|(mean, stddev)| {
+                let (Some(mean), Some(stddev)) = (mean, stddev) else {
+                    return Ok(None);
+                };
+                if stddev < 0.0 {
+                    return exec_err!("stddev must be non-negative, got {stddev}");
+                }
+                Ok(Some(mean + stddev * box_muller(&mut rng)))
+            })
+            .collect::<Result<Float64Array>>()?;
+        Ok(ColumnarValue::Array(Arc::new(out)))
     }
-}
-
-/// Pull the first row of `arr` as `Option<f64>`. Used to extract the scalar
-/// `mean`/`stddev` arguments.
-fn first_f64(arr: &ArrayRef) -> Option<f64> {
-    let a = arr.as_primitive::<Float64Type>();
-    (!a.is_empty() && a.is_valid(0)).then(|| a.value(0))
 }
 
 /// Standard Box–Muller transform: produces a single N(0, 1) sample.

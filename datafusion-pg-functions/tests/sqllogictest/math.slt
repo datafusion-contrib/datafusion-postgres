@@ -380,6 +380,74 @@ ORDER BY op
 0.9 10
 1.0 11
 
+# Every argument is read per row, and any numeric type is accepted.
+query I
+SELECT width_bucket(op, 0, high, cnt)
+FROM (VALUES (1.0, 2.0, 4), (10.0, 11.0, 5)) AS t(op, high, cnt)
+----
+3
+5
+
+query I
+SELECT width_bucket(CAST(5 AS DECIMAL(5,2)), CAST(0 AS SMALLINT), 10, CAST(5 AS SMALLINT))
+----
+3
+
+query I
+SELECT width_bucket(5, 0, 10, NULL)
+----
+NULL
+
+# The thresholds form takes any orderable type, coerced with the operand.
+query I
+SELECT width_bucket(5, ARRAY[1.5, 6])
+----
+1
+
+query I
+SELECT width_bucket(DATE '2024-05-01', ARRAY[DATE '2024-01-01', DATE '2024-03-01', DATE '2024-06-01'])
+----
+2
+
+query I
+SELECT width_bucket('m', ARRAY['a', 'n', 'z'])
+----
+1
+
+query I
+SELECT width_bucket(5, arrow_cast(ARRAY[1, 6], 'LargeList(Int64)'))
+----
+1
+
+query I
+SELECT width_bucket(5, arrow_cast(ARRAY[1, 6], 'FixedSizeList(2, Int64)'))
+----
+1
+
+query I
+SELECT width_bucket(x, t) FROM (VALUES (1, ARRAY[0, 5]), (7, ARRAY[0, 5, 10])) AS v(x, t)
+----
+1
+2
+
+query I
+SELECT width_bucket(x, ARRAY[0, 5, 10]) FROM (VALUES (-1), (0), (7), (CAST(NULL AS INT)), (10)) AS v(x)
+----
+0
+1
+2
+NULL
+3
+
+query I
+SELECT width_bucket(5, NULL)
+----
+NULL
+
+# PostgreSQL: ERROR: thresholds array must not contain NULLs
+query error thresholds array must not contain NULLs
+SELECT width_bucket(5, ARRAY[1, NULL])
+
 # ============================================================================
 # random_normal -- non-deterministic, test statistical properties
 # ============================================================================
@@ -397,6 +465,30 @@ query R
 SELECT abs((SELECT avg(random_normal(100.0, 0.5)) FROM generate_series(1, 10000)) - 100.0) < 0.05
 ----
 true
+
+# Integer arguments are cast to double precision.
+query R
+SELECT abs((SELECT avg(random_normal(100, 1)) FROM generate_series(1, 10000)) - 100.0) < 0.1
+----
+true
+
+# The stddev argument defaults to 1.
+query R
+SELECT abs((SELECT avg(random_normal(-50)) FROM generate_series(1, 10000)) + 50.0) < 0.1
+----
+true
+
+# One sample per row, even with constant arguments.
+query I
+SELECT count(DISTINCT random_normal(1, 2)) FROM generate_series(1, 50)
+----
+50
+
+# Strict, as in PostgreSQL.
+query R
+SELECT random_normal(NULL, 1)
+----
+NULL
 
 # Negative stddev must be rejected (returns execution error -> NULL is not ok).
 # sqllogictest's `statement error` directive asserts that the SQL fails.

@@ -24,14 +24,14 @@
 
 use datafusion::arrow::array::{BooleanArray, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion::common::{Result, exec_datafusion_err, exec_err};
 use datafusion::logical_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 use icu_casemap::CaseMapper;
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{map_utf8, simple_udf};
+use super::{map_utf8, scalar_str, simple_udf};
 
 // ---------------------------------------------------------------------------
 // normalize(text [, form]) → text
@@ -49,10 +49,7 @@ fn normalizer(form: &str) -> Option<fn(&str) -> String> {
 }
 
 fn normalize(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let form = match args.get(1) {
-        Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(f)))) => f.as_str(),
-        _ => "NFC",
-    };
+    let form = scalar_str("normalize", args, 1)?.unwrap_or("NFC");
     let normalize = normalizer(form);
     map_utf8::<_, StringArray>(&args[..1], |v| {
         let Some(s) = v else { return Ok(None) };
@@ -72,10 +69,7 @@ simple_udf!(
     create_normalize_udf,
     "normalize",
     signature = Signature::one_of(
-        vec![
-            TypeSignature::Exact(vec![DataType::Utf8]),
-            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
-        ],
+        vec![TypeSignature::String(1), TypeSignature::String(2),],
         Volatility::Immutable,
     ),
     returns = DataType::Utf8,
@@ -100,7 +94,7 @@ simple_udf!(
     CasefoldUDF,
     create_casefold_udf,
     "casefold",
-    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    signature = Signature::string(1, Volatility::Immutable),
     returns = DataType::Utf8,
     invoke = |args| map_utf8::<_, StringArray>(args, |v| Ok(v.map(casefold_str))),
 );
@@ -123,7 +117,7 @@ simple_udf!(
     UnicodeAssignedUDF,
     create_unicode_assigned_udf,
     "unicode_assigned",
-    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    signature = Signature::string(1, Volatility::Immutable),
     returns = DataType::Boolean,
     invoke = |args| map_utf8::<_, BooleanArray>(args, |v| Ok(v.map(is_unicode_assigned))),
 );
@@ -193,7 +187,7 @@ simple_udf!(
     UnistrUDF,
     create_unistr_udf,
     "unistr",
-    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    signature = Signature::string(1, Volatility::Immutable),
     returns = DataType::Utf8,
     invoke = |args| map_utf8::<_, StringArray>(args, |v| v.map(decode_unistr).transpose()),
 );

@@ -12,18 +12,25 @@
 //!   threshold `operand` is less than, plus 1; if `operand` is below the
 //!   lowest threshold it returns 0. `thresholds` must be sorted ascending.
 //!
-//! Both forms accept any numeric type. DataFusion does not ship either form.
+//! The equal-width form accepts any numeric type, the thresholds form any
+//! orderable type. DataFusion does not ship either form.
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, PrimitiveBuilder};
-use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Int64Type};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, GenericListArray, Int32Array, OffsetSizeTrait, make_comparator,
+    new_null_array,
+};
+use datafusion::arrow::compute::SortOptions;
+use datafusion::arrow::datatypes::{DataType, Float64Type, Int64Type};
 use datafusion::common::{Result, exec_err};
+use datafusion::functions::utils::make_scalar_function;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
+
+use crate::coercion::{float64_arg, int64_arg};
 
 /// Create the PostgreSQL `width_bucket` UDF (supports both forms).
 pub fn create_width_bucket_udf() -> ScalarUDF {
@@ -47,35 +54,16 @@ impl WidthBucketUDF {
             signature: Signature::one_of(
                 vec![
                     // 4-arg equal-width form: (operand, low, high, count)
-                    TypeSignature::Exact(vec![
-                        DataType::Float64,
-                        DataType::Float64,
-                        DataType::Float64,
-                        DataType::Int32,
+                    TypeSignature::Coercible(vec![
+                        float64_arg(),
+                        float64_arg(),
+                        float64_arg(),
+                        int64_arg(),
                     ]),
-                    TypeSignature::Exact(vec![
-                        DataType::Float64,
-                        DataType::Float64,
-                        DataType::Float64,
-                        DataType::Int64,
-                    ]),
-                    TypeSignature::Exact(vec![
-                        DataType::Float32,
-                        DataType::Float32,
-                        DataType::Float32,
-                        DataType::Int32,
-                    ]),
-                    TypeSignature::Exact(vec![
-                        DataType::Float32,
-                        DataType::Float32,
-                        DataType::Float32,
-                        DataType::Int64,
-                    ]),
-                    // 2-arg sorted-thresholds form: (operand, thresholds[])
-                    TypeSignature::Exact(vec![
-                        DataType::Float64,
-                        DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true))),
-                    ]),
+                    // 2-arg sorted-thresholds form: (operand, thresholds[]),
+                    // with the operand and the elements coerced to one type,
+                    // like Postgres' `anycompatible, anycompatiblearray`.
+                    Signature::element_and_array(Volatility::Immutable).type_signature,
                 ],
                 Volatility::Immutable,
             ),
@@ -97,60 +85,74 @@ impl ScalarUDFImpl for WidthBucketUDF {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        match arrays.len() {
-            4 => equal_width_form(&arrays),
-            2 => thresholds_form(&arrays),
-            n => exec_err!("width_bucket expects 2 or 4 arguments, got {n}"),
-        }
+        let [operand, thresholds] = args.args.as_slice() else {
+            return make_scalar_function(
+                |args: &[ArrayRef]| {
+                    let [operand, low, high, count] = args else {
+                        return exec_err!(
+                            "width_bucket expects 2 or 4 arguments, got {}",
+                            args.len()
+                        );
+                    };
+                    equal_width_form(operand, low, high, count)
+                },
+                vec![],
+            )(&args.args);
+        };
+        // A constant thresholds array is shared by every row rather than
+        // repeated for each.
+        let shared = matches!(thresholds, ColumnarValue::Scalar(_));
+        let thresholds = thresholds.to_array(if shared { 1 } else { args.number_rows })?;
+        let operand = operand.to_array(args.number_rows)?;
+        let out = match thresholds.data_type() {
+            DataType::List(_) => thresholds_form(&operand, thresholds.as_list::<i32>(), shared),
+            DataType::LargeList(_) => {
+                thresholds_form(&operand, thresholds.as_list::<i64>(), shared)
+            }
+            DataType::Null => Ok(new_null_array(&DataType::Int32, operand.len())),
+            other => exec_err!("width_bucket thresholds must be an array, got {other}"),
+        }?;
+        Ok(ColumnarValue::Array(out))
     }
 }
 
-/// `width_bucket(operand, low, high, count)` — equal-width form.
-fn equal_width_form(args: &[ArrayRef]) -> Result<ColumnarValue> {
-    let operand = &args[0];
-    let low = &args[1];
-    let high = &args[2];
-    let count = &args[3];
-
-    if operand.data_type() != low.data_type() || operand.data_type() != high.data_type() {
-        return exec_err!(
-            "width_bucket requires operand/low/high to share a type; got {:?}/{:?}/{:?}",
-            operand.data_type(),
-            low.data_type(),
-            high.data_type()
-        );
-    }
-
-    let counts: Option<i64> = match count.data_type() {
-        DataType::Int32 => count
-            .as_primitive::<Int32Type>()
-            .iter()
-            .next()
-            .flatten()
-            .map(|v| v as i64),
-        DataType::Int64 => count.as_primitive::<Int64Type>().iter().next().flatten(),
-        other => return exec_err!("width_bucket count must be int4/int8, got {other:?}"),
-    };
-    let Some(count) = counts.filter(|&c| c > 0) else {
-        return exec_err!("width_bucket count must be a positive integer");
-    };
-
-    let operand = as_f64(operand)?;
-    let bounds = (first_f64(low)?, first_f64(high)?);
-    let mut out: PrimitiveBuilder<Int32Type> = PrimitiveBuilder::with_capacity(operand.len());
-    for op in operand.iter() {
-        let (Some(op), (Some(lo), Some(hi))) = (op, bounds) else {
-            out.append_null();
-            continue;
+/// `width_bucket(operand, low, high, count)` — equal-width form, on the
+/// `Float64` and `Int64` arguments the signature coerces to.
+fn equal_width_form(
+    operand: &ArrayRef,
+    low: &ArrayRef,
+    high: &ArrayRef,
+    count: &ArrayRef,
+) -> Result<ArrayRef> {
+    let [operand, low, high] = [operand, low, high].map(|a| a.as_primitive::<Float64Type>());
+    let rows = (operand.iter())
+        .zip(low)
+        .zip(high)
+        .zip(count.as_primitive::<Int64Type>());
+    int32_buckets(rows.map(|(((op, lo), hi), count)| {
+        let (Some(op), Some(lo), Some(hi), Some(count)) = (op, lo, hi, count) else {
+            return Ok(None);
         };
+        if count <= 0 {
+            return exec_err!("width_bucket count must be a positive integer");
+        }
         if lo >= hi {
             return exec_err!("width_bucket requires low < high, got low={lo}, high={hi}");
         }
-        let bucket = equal_width_bucket_f64(op, lo, hi, count);
-        out.append_value(bucket as i32);
-    }
-    Ok(ColumnarValue::Array(Arc::new(out.finish())))
+        Ok(Some(equal_width_bucket_f64(op, lo, hi, count)))
+    }))
+}
+
+/// Collect bucket numbers into an `Int32` array, failing on any error or on a
+/// bucket number out of `int4` range.
+fn int32_buckets(buckets: impl Iterator<Item = Result<Option<i64>>>) -> Result<ArrayRef> {
+    let out = buckets
+        .map(|b| {
+            b?.map(|b| i32::try_from(b).or_else(|_| exec_err!("integer out of range")))
+                .transpose()
+        })
+        .collect::<Result<Int32Array>>()?;
+    Ok(Arc::new(out))
 }
 
 fn equal_width_bucket_f64(op: f64, low: f64, high: f64, count: i64) -> i64 {
@@ -171,61 +173,57 @@ fn equal_width_bucket_f64(op: f64, low: f64, high: f64, count: i64) -> i64 {
     }
 }
 
-/// `width_bucket(operand, thresholds)` — sorted-array form.
-fn thresholds_form(args: &[ArrayRef]) -> Result<ColumnarValue> {
-    let operand = &args[0];
-    let thresholds = &args[1];
-
-    let Some(thresholds_list) = as_f64_list(thresholds) else {
-        return exec_err!(
-            "width_bucket thresholds must be a sorted list of f64, got {:?}",
-            thresholds.data_type()
-        );
+/// `width_bucket(operand, thresholds)` — sorted-array form: the number of
+/// thresholds that `operand` is greater than or equal to. The signature
+/// coerces `operand` and the thresholds to one type, so any orderable type
+/// works, as in Postgres. With `shared`, the single row of `thresholds`
+/// applies to every operand.
+fn thresholds_form<O: OffsetSizeTrait>(
+    operand: &ArrayRef,
+    thresholds: &GenericListArray<O>,
+    shared: bool,
+) -> Result<ArrayRef> {
+    let values = thresholds.values();
+    let offsets = thresholds.offsets();
+    let range = |row: usize| offsets[row].as_usize()..offsets[row + 1].as_usize();
+    let check_no_nulls = |row: usize| {
+        if range(row).any(|j| values.is_null(j)) {
+            return exec_err!("width_bucket thresholds array must not contain NULLs");
+        }
+        Ok(())
     };
-
-    let mut out: PrimitiveBuilder<Int32Type> = PrimitiveBuilder::with_capacity(operand.len());
-    for op in as_f64(operand)?.iter() {
-        let Some(op) = op else {
-            out.append_null();
-            continue;
-        };
-        // Postgres: returns the bucket number = (index of first threshold that
-        // op <) + 0 if op is below the first threshold. Equivalently, number
-        // of thresholds op >=, clamped to [0, len]; a NaN operand is >= none.
-        let bucket = thresholds_list.iter().filter(|&&t| op >= t).count();
-        out.append_value(bucket as i32);
+    if shared {
+        check_no_nulls(0)?;
     }
-    Ok(ColumnarValue::Array(Arc::new(out.finish())))
-}
-
-/// `arr` (a float array) as `Float64`; widening `Float32` is exact.
-fn as_f64(arr: &ArrayRef) -> Result<Float64Array> {
-    Ok(cast(arr, &DataType::Float64)?
-        .as_primitive::<Float64Type>()
-        .clone())
-}
-
-/// The first row of the float array `arr`, as `f64`.
-fn first_f64(arr: &ArrayRef) -> Result<Option<f64>> {
-    if arr.is_empty() {
-        return Ok(None);
-    }
-    Ok(as_f64(&arr.slice(0, 1))?.iter().next().flatten())
-}
-
-fn as_f64_list(arr: &ArrayRef) -> Option<Vec<f64>> {
-    let list = arr.as_list::<i32>();
-    if list.len() != 1 || list.is_null(0) {
-        return None;
-    }
-    let row = list.value(0);
-    let f = row.as_primitive::<Float64Type>();
-    Some(f.iter().map(|v| v.unwrap_or(f64::NAN)).collect())
+    let cmp = make_comparator(operand, values, SortOptions::default())?;
+    int32_buckets((0..operand.len()).map(|i| {
+        let row = if shared { 0 } else { i };
+        if operand.is_null(i) || thresholds.is_null(row) {
+            return Ok(None);
+        }
+        if !shared {
+            check_no_nulls(row)?;
+        }
+        // Binary search, as in Postgres, which requires sorted thresholds:
+        // `lo` ends at the first threshold greater than the operand.
+        let range = range(row);
+        let (mut lo, mut hi) = (range.start, range.end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if cmp(i, mid).is_ge() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Some((lo - range.start) as i64))
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Int32Type;
     use datafusion::prelude::SessionContext;
 
     async fn run_i32(ctx: &SessionContext, sql: &str) -> Option<i32> {

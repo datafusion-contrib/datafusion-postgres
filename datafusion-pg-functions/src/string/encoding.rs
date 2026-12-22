@@ -39,7 +39,7 @@ simple_udf!(
     PgClientEncodingUDF,
     create_pg_client_encoding_udf,
     "pg_client_encoding",
-    signature = Signature::exact(vec![], Volatility::Stable),
+    signature = Signature::nullary(Volatility::Stable),
     returns = DataType::Utf8,
     invoke = |_| Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
         "UTF8".to_string()
@@ -52,10 +52,7 @@ simple_udf!(
     create_to_ascii_udf,
     "to_ascii",
     signature = Signature::one_of(
-        vec![
-            TypeSignature::Exact(vec![DataType::Utf8]),
-            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
-        ],
+        vec![TypeSignature::String(1), TypeSignature::String(2),],
         Volatility::Immutable,
     ),
     returns = DataType::Utf8,
