@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ParamValues;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::*;
 use datafusion::sql::parser::Statement;
@@ -243,6 +244,9 @@ impl SimpleQueryHandler for DfSessionService {
 
         let mut results = vec![];
         'stmt: for statement in statements {
+            // The opt-in lasts until `ReadyForQuery`, so it must not leak from
+            // an earlier statement of the same query string.
+            client.set_cancel_on_disconnect(false);
             // Call query hooks with the parsed statement
             let session_context = self.session_for(client).await?;
             for hook in &self.query_hooks {
@@ -257,6 +261,7 @@ impl SimpleQueryHandler for DfSessionService {
 
             let query = statement.to_string();
             let df = client::execute_statement(client, &session_context, &query).await?;
+            client.set_cancel_on_disconnect(is_side_effect_free(df.logical_plan()));
 
             if matches!(statement, sqlparser::ast::Statement::Insert(_)) {
                 let resp = map_rows_affected_for_insert(&df).await?;
@@ -302,6 +307,13 @@ impl ExtendedQueryHandler for DfSessionService {
     {
         let query = &portal.statement.statement.0;
         log::debug!("Received execute extended query: {query}");
+        // Set on every `Execute`: the opt-in lasts until `Sync`, across the
+        // other portals executed in the same pipeline.
+        client.set_cancel_on_disconnect(matches!(
+            &portal.statement.statement,
+            (_, Some((_, plan))) if is_side_effect_free(plan)
+        ));
+
         let session_context = self.session_for(client).await?;
         if let (_, Some((statement, plan))) = &portal.statement.statement {
             let param_types = planner::get_inferred_parameter_types(plan)
@@ -416,6 +428,25 @@ fn check_cached_schema(cached: &LogicalPlan, current: &LogicalPlan) -> PgWireRes
         )));
     }
     Ok(())
+}
+
+/// Whether running `plan` only reads data, so that abandoning it midway
+/// leaves no partial writes or half-applied session changes behind.
+fn is_side_effect_free(plan: &LogicalPlan) -> bool {
+    let walk = plan.apply_with_subqueries(|node| {
+        Ok(match node {
+            // Unlike `EXPLAIN ANALYZE`, `EXPLAIN` only plans its input.
+            LogicalPlan::Explain(_) => TreeNodeRecursion::Jump,
+            LogicalPlan::Dml(_)
+            | LogicalPlan::Ddl(_)
+            | LogicalPlan::Copy(_)
+            | LogicalPlan::Statement(_)
+            | LogicalPlan::Extension(_) => TreeNodeRecursion::Stop,
+            _ => TreeNodeRecursion::Continue,
+        })
+    });
+    // `Stop` is only returned when the walk was cut short by a side effect.
+    !matches!(walk, Ok(TreeNodeRecursion::Stop))
 }
 
 pub(crate) async fn map_rows_affected_for_insert(df: &DataFrame) -> PgWireResult<Response> {
@@ -1165,5 +1196,25 @@ mod tests {
         .unwrap();
 
         assert!(matches!(&responses[0], Response::Query(_)));
+    }
+
+    #[tokio::test]
+    async fn test_is_side_effect_free() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t (a INT)").await.unwrap();
+        let state = ctx.state();
+        for (sql, expected) in [
+            ("SELECT a FROM t", true),
+            ("SELECT 1 WHERE EXISTS (SELECT a FROM t)", true),
+            ("EXPLAIN INSERT INTO t VALUES (1)", true),
+            ("INSERT INTO t VALUES (1)", false),
+            ("EXPLAIN ANALYZE INSERT INTO t VALUES (1)", false),
+            ("CREATE TABLE u AS SELECT a FROM t", false),
+            ("COPY t TO '/tmp/t.csv'", false),
+            ("SET datafusion.execution.batch_size = 1", false),
+        ] {
+            let plan = state.create_logical_plan(sql).await.unwrap();
+            assert_eq!(is_side_effect_free(&plan), expected, "{sql}");
+        }
     }
 }
