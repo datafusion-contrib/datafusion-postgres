@@ -11,7 +11,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Int32Type, SchemaRef};
 use datafusion::arrow::ipc::reader::FileReader;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::{MemTable, SchemaProvider, TableFunctionImpl};
-use datafusion::common::config_err;
+use datafusion::common::config_datafusion_err;
 use datafusion::common::utils::SingleRowListArrayBuilder;
 use datafusion::datasource::TableProvider;
 use datafusion::error::{DataFusionError, Result};
@@ -1511,7 +1511,7 @@ where
     session_context
         .catalog(catalog_name)
         .ok_or_else(|| {
-            config_err!("Catalog not found when registering pg_catalog: {catalog_name}")
+            config_datafusion_err!("Catalog not found when registering pg_catalog: {catalog_name}")
         })?
         .register_schema("pg_catalog", pg_catalog.clone())?;
 
