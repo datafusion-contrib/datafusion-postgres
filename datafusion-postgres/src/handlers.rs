@@ -21,13 +21,14 @@ use pgwire::api::{
 };
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
+use pgwire::messages::startup::ParameterStatus;
 use pgwire::types::format::FormatOptions;
 
 use crate::hooks::QueryHook;
 use crate::hooks::cursor::CursorStatementHook;
-use crate::hooks::set_show::SetShowHook;
+use crate::hooks::set_show::{SetShowHook, session_time_zone};
 use crate::hooks::transactions::TransactionStatementHook;
-use crate::session::{execute_plan, refresh_plan, session_for};
+use crate::session::{execute_plan, refresh_plan, session_for, startup_timezone};
 use crate::{client, planner};
 use arrow_pg::datatypes::df;
 use arrow_pg::datatypes::{arrow_schema_to_pg_fields, into_pg_type};
@@ -36,12 +37,54 @@ use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 /// Simple startup handler that does no authentication
 pub struct SimpleStartupHandler {
     connection_manager: Arc<ConnectionManager>,
+    /// The template's `datafusion.execution.time_zone`: the zone connections
+    /// run in unless their startup parameters say otherwise.
+    default_time_zone: Option<String>,
 }
 
 #[async_trait::async_trait]
 impl NoopStartupHandler for SimpleStartupHandler {
     fn connection_manager(&self) -> Option<Arc<ConnectionManager>> {
         Some(self.connection_manager.clone())
+    }
+
+    /// Report the time zone the connection will run in.
+    ///
+    /// pgwire's default startup parameters carry a placeholder `TimeZone`
+    /// (`Etc/UTC`) that ignores both the template and a `TimeZone` startup
+    /// parameter (JDBC sends one). Postgres reports GUCs set from startup
+    /// parameters; this `ParameterStatus`, sent before `ReadyForQuery`, does
+    /// the same. An unknown zone is skipped here and ignored when the
+    /// connection's session is created, so both always agree.
+    async fn post_startup<C>(
+        &self,
+        client: &mut C,
+        message: pgwire::messages::PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + futures::Sink<PgWireBackendMessage> + Unpin + Send,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as futures::Sink<PgWireBackendMessage>>::Error>,
+    {
+        use futures::SinkExt;
+
+        if !matches!(message, pgwire::messages::PgWireFrontendMessage::Startup(_)) {
+            return Ok(());
+        }
+        let zone = startup_timezone(client)
+            .filter(|zone| {
+                zone.parse::<datafusion::common::config::ConfigTimeZone>()
+                    .is_ok()
+            })
+            .map(str::to_owned)
+            .or_else(|| self.default_time_zone.clone());
+        client
+            .send(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                "TimeZone".to_owned(),
+                zone.unwrap_or_else(|| "UTC".to_owned()),
+            )))
+            .await?;
+        Ok(())
     }
 }
 
@@ -56,6 +99,7 @@ impl HandlerFactory {
         session_context: Arc<SessionContext>,
         query_hooks: Vec<Arc<dyn QueryHook>>,
     ) -> Self {
+        let default_time_zone = session_time_zone(&session_context);
         let session_service = Arc::new(DfSessionService::new_with_hooks(
             session_context,
             query_hooks,
@@ -66,6 +110,7 @@ impl HandlerFactory {
             cancel_handler: Arc::new(DefaultCancelHandler::new(connection_manager.clone())),
             startup_handler: Arc::new(SimpleStartupHandler {
                 connection_manager: connection_manager.clone(),
+                default_time_zone,
             }),
         }
     }
@@ -146,8 +191,12 @@ impl DfSessionService {
     }
 
     /// The session of the connection behind `client`: private to the
-    /// connection, created from the template on first use.
-    fn session_for(&self, client: &dyn ClientInfo) -> Arc<SessionContext> {
+    /// connection, created from the template on first use. Not `async`, so
+    /// that the `&dyn ClientInfo` is not held across the `await`.
+    fn session_for<'a>(
+        &'a self,
+        client: &'a dyn ClientInfo,
+    ) -> impl std::future::Future<Output = PgWireResult<Arc<SessionContext>>> + Send + 'a {
         session_for(&self.session_template, client)
     }
 }
@@ -195,7 +244,7 @@ impl SimpleQueryHandler for DfSessionService {
         let mut results = vec![];
         'stmt: for statement in statements {
             // Call query hooks with the parsed statement
-            let session_context = self.session_for(client);
+            let session_context = self.session_for(client).await?;
             for hook in &self.query_hooks {
                 if let Some(result) = hook
                     .handle_simple_query(&statement, &session_context, client)
@@ -253,7 +302,7 @@ impl ExtendedQueryHandler for DfSessionService {
     {
         let query = &portal.statement.statement.0;
         log::debug!("Received execute extended query: {query}");
-        let session_context = self.session_for(client);
+        let session_context = self.session_for(client).await?;
         if let (_, Some((statement, plan))) = &portal.statement.statement {
             let param_types = planner::get_inferred_parameter_types(plan)
                 .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
@@ -424,7 +473,7 @@ impl QueryParser for Parser {
         let statement = statements.remove(0);
         let query = statement.to_string();
 
-        let context = session_for(&self.session_template, client);
+        let context = session_for(&self.session_template, client).await?;
         let state = context.state();
 
         for hook in &self.query_hooks {
@@ -519,6 +568,7 @@ fn parameter_wire_types(plan: &LogicalPlan) -> PgWireResult<Vec<Type>> {
 #[cfg(test)]
 mod tests {
     use datafusion::prelude::SessionContext;
+    use pgwire::messages::PgWireFrontendMessage;
 
     use super::*;
     use crate::testing::{MockClient, row_texts};
@@ -788,6 +838,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(row_texts(count).await, vec![vec![Some("3".to_string())]]);
+    }
+
+    /// A client that sent `TimeZone` in its startup message, as JDBC does
+    /// (pgwire stores startup parameters verbatim).
+    fn client_with_startup_timezone(zone: &str) -> MockClient {
+        let mut client = MockClient::new();
+        client
+            .metadata_mut()
+            .insert("TimeZone".to_owned(), zone.to_owned());
+        client
+    }
+
+    /// The `TimeZone` reported to `client` at startup, before `ReadyForQuery`.
+    async fn startup_time_zone_status(
+        template: Arc<SessionContext>,
+        client: &mut MockClient,
+    ) -> Option<String> {
+        use pgwire::messages::startup::Startup;
+
+        let factory = HandlerFactory::new_with_hooks(template, vec![]);
+        factory
+            .startup_handler
+            .post_startup(client, PgWireFrontendMessage::Startup(Startup::default()))
+            .await
+            .unwrap();
+        client
+            .sent_messages()
+            .iter()
+            .filter_map(|message| match message {
+                PgWireBackendMessage::ParameterStatus(status) if status.name == "TimeZone" => {
+                    Some(status.value.clone())
+                }
+                _ => None,
+            })
+            .next_back()
+    }
+
+    #[tokio::test]
+    async fn startup_time_zone_is_reported_and_applied() {
+        let template = Arc::new(SessionContext::new());
+        // No startup parameter: the template's zone, not pgwire's `Etc/UTC`.
+        let reported = startup_time_zone_status(template.clone(), &mut MockClient::new()).await;
+        assert_eq!(reported.as_deref(), Some("UTC"));
+        // A template zone is what connections run in.
+        let zoned = Arc::new(SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new()
+                .set_str("datafusion.execution.time_zone", "America/Denver"),
+        ));
+        let reported = startup_time_zone_status(zoned.clone(), &mut MockClient::new()).await;
+        assert_eq!(reported.as_deref(), Some("America/Denver"));
+        // A valid startup `TimeZone` wins over the template; an unknown one is
+        // skipped, and ignored again when the session is created.
+        let reported = startup_time_zone_status(
+            zoned.clone(),
+            &mut client_with_startup_timezone("Asia/Shanghai"),
+        )
+        .await;
+        assert_eq!(reported.as_deref(), Some("Asia/Shanghai"));
+        let reported = startup_time_zone_status(
+            zoned,
+            &mut client_with_startup_timezone("Mars/Olympus_Mons"),
+        )
+        .await;
+        assert_eq!(reported.as_deref(), Some("America/Denver"));
+
+        // What is reported is what the connection runs in, and `RESET` returns
+        // to it: it is the connection's initial setting.
+        let service = crate::testing::setup_handlers();
+        let mut client = client_with_startup_timezone("Asia/Shanghai");
+        let show = query(&service, &mut client, "SHOW timezone").await.unwrap();
+        assert_eq!(
+            row_texts(show).await,
+            vec![vec![Some("Asia/Shanghai".to_string())]]
+        );
+        query(&service, &mut client, "SET TIME ZONE 'UTC'")
+            .await
+            .unwrap();
+        query(&service, &mut client, "RESET timezone")
+            .await
+            .unwrap();
+        let show = query(&service, &mut client, "SHOW timezone").await.unwrap();
+        assert_eq!(
+            row_texts(show).await,
+            vec![vec![Some("Asia/Shanghai".to_string())]]
+        );
     }
 
     fn assert_execution_tag(response: &Response, expected: &str) {

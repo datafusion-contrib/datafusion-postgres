@@ -7,6 +7,9 @@ connection that created it, while catalog changes (`CREATE TABLE`, `INSERT`)
 made through one connection are visible to the other.
 """
 
+import socket
+import struct
+
 import psycopg
 
 TIMESTAMPTZ_OID = 1184
@@ -142,6 +145,97 @@ def test_catalog_changes_are_visible_to_every_connection(alice, bob):
     print("  ✓ CREATE TABLE / INSERT through one connection are visible to the other")
 
 
+def recv_exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise RuntimeError("connection closed by server")
+        data += chunk
+    return data
+
+
+def backend_messages_until_ready(sock):
+    """Backend messages up to and including ReadyForQuery, as (kind, body)."""
+    messages = []
+    while True:
+        head = recv_exact(sock, 5)
+        kind, length = head[:1], struct.unpack("!i", head[1:])[0]
+        messages.append((kind, recv_exact(sock, length - 4)))
+        if kind == b"Z":
+            return messages
+
+
+def simple_query(sock, sql):
+    """Run a simple-protocol query on a raw socket; its data rows as text."""
+    body = sql.encode() + b"\0"
+    sock.sendall(b"Q" + struct.pack("!i", len(body) + 4) + body)
+    rows = []
+    for kind, body in backend_messages_until_ready(sock):
+        assert kind != b"E", body
+        if kind == b"D":
+            columns = struct.unpack("!h", body[:2])[0]
+            pos, row = 2, []
+            for _ in range(columns):
+                (length,) = struct.unpack("!i", body[pos : pos + 4])
+                pos += 4
+                if length < 0:
+                    row.append(None)
+                else:
+                    row.append(body[pos : pos + length].decode())
+                    pos += length
+            rows.append(row)
+    return rows
+
+
+def startup_with_parameters(parameters):
+    """Connect with startup `parameters` beyond user and database.
+
+    libpq rejects `TimeZone` as a connection option, so a JDBC-style startup
+    message needs a raw client. Returns the socket, positioned after
+    ReadyForQuery, and the parameter statuses the server reported.
+    """
+    payload = struct.pack("!i", 196608)
+    for key, value in {"user": "postgres", "database": "public", **parameters}.items():
+        payload += key.encode() + b"\0" + value.encode() + b"\0"
+    payload += b"\0"
+    sock = socket.create_connection(("127.0.0.1", 5433))
+    sock.sendall(struct.pack("!i", len(payload) + 4) + payload)
+    statuses = {}
+    for kind, body in backend_messages_until_ready(sock):
+        assert kind != b"E", body
+        if kind == b"S":
+            name, value = body.rstrip(b"\0").split(b"\0", 1)
+            statuses[name.decode()] = value.decode()
+    return sock, statuses
+
+
+def test_startup_time_zone_parameter():
+    """JDBC sends `TimeZone` in its startup message. Postgres treats startup
+    parameters as session settings: the zone is reported before ReadyForQuery
+    and is the connection's initial time zone."""
+    sock, reported = startup_with_parameters({"TimeZone": "Asia/Shanghai"})
+    try:
+        assert reported.get("TimeZone") == "Asia/Shanghai", reported.get("TimeZone")
+        assert simple_query(sock, "SHOW timezone") == [["Asia/Shanghai"]]
+        simple_query(sock, "SET TIME ZONE 'UTC'")
+        simple_query(sock, "RESET timezone")
+        assert simple_query(sock, "SHOW timezone") == [["Asia/Shanghai"]]
+    finally:
+        sock.close()
+
+    # Without one, the template's zone is reported (UTC here), not pgwire's
+    # `Etc/UTC` placeholder. An unknown zone is skipped, and ignored by the
+    # session as well.
+    for parameters in ({}, {"TimeZone": "Mars/Olympus_Mons"}):
+        sock, reported = startup_with_parameters(parameters)
+        try:
+            assert reported.get("TimeZone") == "UTC", reported.get("TimeZone")
+            assert simple_query(sock, "SHOW timezone") == [["UTC"]]
+        finally:
+            sock.close()
+
+
 def main():
     print("🔐 Testing per-connection sessions")
     print("=" * 50)
@@ -160,6 +254,9 @@ def main():
 
             print("\n📝 Test 4: cached plans and shared views")
             test_cached_plans_and_views_use_the_executing_session(a, b)
+
+            print("\n📝 Test 5: startup TimeZone parameter")
+            test_startup_time_zone_parameter()
     finally:
         alice.close()
         bob.close()

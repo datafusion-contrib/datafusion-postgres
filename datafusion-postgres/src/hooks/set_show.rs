@@ -361,7 +361,7 @@ async fn reset_settings(
 
 /// The session's effective time zone as the user wrote it, or `None` while
 /// the session uses the default.
-fn session_time_zone(session_context: &SessionContext) -> Option<String> {
+pub(crate) fn session_time_zone(session_context: &SessionContext) -> Option<String> {
     session_context
         .state()
         .config()
@@ -387,7 +387,7 @@ fn is_time_zone_parameter(parameter: &str) -> bool {
 /// written to the config directly: an unknown zone is rejected by the config
 /// (leaving the current setting untouched), and the functions that depend on
 /// the time zone (such as `now()`) are re-initialized with the new value.
-async fn set_session_timezone(
+pub(crate) async fn set_session_timezone(
     session_context: &SessionContext,
     zone: &str,
 ) -> Result<(), DataFusionError> {
