@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    ArrayRef, BooleanArray, Int32Array, ListBuilder, RecordBatch, StringArray, StringBuilder,
-    TimestampMicrosecondBuilder,
+    ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray, new_null_array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -56,72 +55,40 @@ impl<P: PgCatalogContextProvider> PgRolesTable<P> {
     async fn get_data(this: Self) -> Result<RecordBatch> {
         let mut rolname = Vec::new();
         let mut rolsuper = Vec::new();
-        let mut rolinherit = Vec::new();
         let mut rolcreaterole = Vec::new();
         let mut rolcreatedb = Vec::new();
         let mut rolcanlogin = Vec::new();
         let mut rolreplication = Vec::new();
-        let mut rolconnlimit = Vec::new();
-        let mut rolpassword: Vec<Option<String>> = Vec::new();
-        let mut rolvaliduntil: Vec<Option<i64>> = Vec::new();
-        let mut rolbypassrls = Vec::new();
-        let mut rolconfig: Vec<Option<Vec<String>>> = Vec::new();
-        let mut oid: Vec<i32> = Vec::new();
 
         for role_name in &this.context_provider.roles().await {
             let role = &this.context_provider.role(role_name).await.unwrap();
             rolname.push(role.name.clone());
             rolsuper.push(role.is_superuser);
-            rolinherit.push(true);
             rolcreaterole.push(role.can_create_role);
             rolcreatedb.push(role.can_create_db);
             rolcanlogin.push(role.can_login);
             rolreplication.push(role.can_replication);
-            rolconnlimit.push(-1);
-            rolpassword.push(None);
-            rolvaliduntil.push(None);
-            rolbypassrls.push(None);
-            rolconfig.push(None);
-            oid.push(0); // TODO: handle oid properly somehow
         }
 
+        let n = rolname.len();
+        let null_column = |name: &str| -> Result<ArrayRef> {
+            let field = this.schema.field_with_name(name)?;
+            Ok(new_null_array(field.data_type(), n))
+        };
         let arrays: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(rolname)),
             Arc::new(BooleanArray::from(rolsuper)),
-            Arc::new(BooleanArray::from(rolinherit)),
+            Arc::new(BooleanArray::from(vec![true; n])), // rolinherit
             Arc::new(BooleanArray::from(rolcreaterole)),
             Arc::new(BooleanArray::from(rolcreatedb)),
             Arc::new(BooleanArray::from(rolcanlogin)),
             Arc::new(BooleanArray::from(rolreplication)),
-            Arc::new(Int32Array::from(rolconnlimit)),
-            Arc::new(StringArray::from(rolpassword)),
-            Arc::new({
-                let mut builder =
-                    TimestampMicrosecondBuilder::with_capacity(rolconfig.len()).with_data_type(
-                        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))),
-                    );
-                for field in &rolvaliduntil {
-                    builder.append_option(field.as_ref().copied());
-                }
-                builder.finish()
-            }),
-            Arc::new(BooleanArray::from(rolbypassrls)),
-            Arc::new({
-                let mut builder = ListBuilder::new(StringBuilder::new());
-                for field in &rolconfig {
-                    match field {
-                        Some(values) => {
-                            for s in values {
-                                builder.values().append_value(s);
-                            }
-                            builder.append(true);
-                        }
-                        None => builder.append(false),
-                    }
-                }
-                builder.finish()
-            }),
-            Arc::new(Int32Array::from(oid)),
+            Arc::new(Int32Array::from(vec![-1; n])), // rolconnlimit
+            null_column("rolpassword")?,
+            null_column("rolvaliduntil")?,
+            null_column("rolbypassrls")?,
+            null_column("rolconfig")?,
+            Arc::new(Int32Array::from(vec![0; n])), // oid, TODO: handle oid properly somehow
         ];
 
         Ok(RecordBatch::try_new(this.schema.clone(), arrays)?)

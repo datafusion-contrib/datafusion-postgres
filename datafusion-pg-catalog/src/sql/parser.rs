@@ -343,8 +343,8 @@ impl PostgresCompatibilityParser {
 
         // Drop whitespace tokens; keep semicolons as they separate statements.
         let filtered_tokens: Vec<Token> = tokens
-            .iter()
-            .map(|t| t.token.clone())
+            .into_iter()
+            .map(|t| t.token)
             .filter(|t| !matches!(t, Token::Whitespace(_)))
             .collect();
 

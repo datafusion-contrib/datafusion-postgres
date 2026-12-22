@@ -3,20 +3,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::{
-    ArrayRef, AsArray, BooleanBuilder, Int32Builder, RecordBatch, StringArray, StringBuilder,
-    as_boolean_array,
-};
+use datafusion::arrow::array::{ArrayRef, AsArray, RecordBatch, StringArray, as_boolean_array};
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, SchemaRef};
 use datafusion::arrow::ipc::reader::FileReader;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::{MemTable, SchemaProvider, TableFunctionImpl};
-use datafusion::common::config_datafusion_err;
 use datafusion::common::utils::SingleRowListArrayBuilder;
+use datafusion::common::{ScalarValue, config_datafusion_err};
 use datafusion::datasource::TableProvider;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
+    Volatility,
 };
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::{Expr, SessionContext, create_udf};
@@ -498,23 +496,25 @@ pub struct ArrowTable {
     data: Vec<RecordBatch>,
 }
 
+/// The bytes of an exported `pg_catalog_arrow_exports/<name>.feather` table.
+macro_rules! feather {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/pg_catalog_arrow_exports/",
+            $name,
+            ".feather"
+        ))
+    };
+}
+
 impl ArrowTable {
     /// Create a new ArrowTable from bytes
-    pub fn from_ipc_data(data: Vec<u8>) -> Result<Self> {
-        let cursor = std::io::Cursor::new(data);
-        let reader = FileReader::try_new(cursor, None)?;
-
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-
-        // Read all record batches from the IPC stream
-        for batch in reader {
-            batches.push(batch?);
-        }
-
+    pub fn from_ipc_data(data: impl AsRef<[u8]>) -> Result<Self> {
+        let reader = FileReader::try_new(std::io::Cursor::new(data), None)?;
         Ok(Self {
-            schema,
-            data: batches,
+            schema: reader.schema(),
+            data: reader.collect::<Result<_, _>>()?,
         })
     }
 
@@ -656,414 +656,68 @@ pub struct PgCatalogStaticTables {
 impl PgCatalogStaticTables {
     pub fn try_new() -> Result<Self> {
         let tables = Self {
-            pg_aggregate: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_aggregate.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_am: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_am.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_amop: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_amop.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_amproc: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_amproc.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_cast: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_cast.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_collation: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_collation.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_conversion: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_conversion.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_language: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_language.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_opclass: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_opclass.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_operator: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_operator.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_opfamily: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_opfamily.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_proc: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_proc.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_range: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_range.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_ts_config: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_ts_config.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_ts_dict: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_ts_dict.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_ts_parser: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_ts_parser.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_ts_template: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_ts_template.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_type: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_type.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_attrdef: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_attrdef.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_auth_members: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_auth_members.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_authid: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_authid.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_constraint: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_constraint.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_db_role_setting: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_db_role_setting.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_default_acl: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_default_acl.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_depend: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_depend.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_description: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_description.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_enum: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_enum.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_event_trigger: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_event_trigger.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_extension: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_extension.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_foreign_data_wrapper: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_foreign_data_wrapper.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_foreign_server: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_foreign_server.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_foreign_table: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_foreign_table.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_index: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_index.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_inherits: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_inherits.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_init_privs: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_init_privs.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_largeobject: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_largeobject.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_largeobject_metadata: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_largeobject_metadata.feather"
-                ))
-                .to_vec(),
-            )?,
+            pg_aggregate: Self::create_arrow_table(feather!("pg_aggregate"))?,
+            pg_am: Self::create_arrow_table(feather!("pg_am"))?,
+            pg_amop: Self::create_arrow_table(feather!("pg_amop"))?,
+            pg_amproc: Self::create_arrow_table(feather!("pg_amproc"))?,
+            pg_cast: Self::create_arrow_table(feather!("pg_cast"))?,
+            pg_collation: Self::create_arrow_table(feather!("pg_collation"))?,
+            pg_conversion: Self::create_arrow_table(feather!("pg_conversion"))?,
+            pg_language: Self::create_arrow_table(feather!("pg_language"))?,
+            pg_opclass: Self::create_arrow_table(feather!("pg_opclass"))?,
+            pg_operator: Self::create_arrow_table(feather!("pg_operator"))?,
+            pg_opfamily: Self::create_arrow_table(feather!("pg_opfamily"))?,
+            pg_proc: Self::create_arrow_table(feather!("pg_proc"))?,
+            pg_range: Self::create_arrow_table(feather!("pg_range"))?,
+            pg_ts_config: Self::create_arrow_table(feather!("pg_ts_config"))?,
+            pg_ts_dict: Self::create_arrow_table(feather!("pg_ts_dict"))?,
+            pg_ts_parser: Self::create_arrow_table(feather!("pg_ts_parser"))?,
+            pg_ts_template: Self::create_arrow_table(feather!("pg_ts_template"))?,
+            pg_type: Self::create_arrow_table(feather!("pg_type"))?,
+            pg_attrdef: Self::create_arrow_table(feather!("pg_attrdef"))?,
+            pg_auth_members: Self::create_arrow_table(feather!("pg_auth_members"))?,
+            pg_authid: Self::create_arrow_table(feather!("pg_authid"))?,
+            pg_constraint: Self::create_arrow_table(feather!("pg_constraint"))?,
+            pg_db_role_setting: Self::create_arrow_table(feather!("pg_db_role_setting"))?,
+            pg_default_acl: Self::create_arrow_table(feather!("pg_default_acl"))?,
+            pg_depend: Self::create_arrow_table(feather!("pg_depend"))?,
+            pg_description: Self::create_arrow_table(feather!("pg_description"))?,
+            pg_enum: Self::create_arrow_table(feather!("pg_enum"))?,
+            pg_event_trigger: Self::create_arrow_table(feather!("pg_event_trigger"))?,
+            pg_extension: Self::create_arrow_table(feather!("pg_extension"))?,
+            pg_foreign_data_wrapper: Self::create_arrow_table(feather!("pg_foreign_data_wrapper"))?,
+            pg_foreign_server: Self::create_arrow_table(feather!("pg_foreign_server"))?,
+            pg_foreign_table: Self::create_arrow_table(feather!("pg_foreign_table"))?,
+            pg_index: Self::create_arrow_table(feather!("pg_index"))?,
+            pg_inherits: Self::create_arrow_table(feather!("pg_inherits"))?,
+            pg_init_privs: Self::create_arrow_table(feather!("pg_init_privs"))?,
+            pg_largeobject: Self::create_arrow_table(feather!("pg_largeobject"))?,
+            pg_largeobject_metadata: Self::create_arrow_table(feather!("pg_largeobject_metadata"))?,
 
-            pg_partitioned_table: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_partitioned_table.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_policy: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_policy.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_publication: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_publication.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_publication_namespace: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_publication_namespace.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_publication_rel: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_publication_rel.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_replication_origin: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_replication_origin.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_rewrite: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_rewrite.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_seclabel: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_seclabel.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_sequence: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_sequence.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_shdepend: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_shdepend.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_shdescription: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_shdescription.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_shseclabel: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_shseclabel.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_statistic: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_statistic.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_statistic_ext: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_statistic_ext.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_statistic_ext_data: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_statistic_ext_data.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_subscription: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_subscription.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_subscription_rel: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_subscription_rel.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_tablespace: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_tablespace.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_trigger: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_trigger.feather"
-                ))
-                .to_vec(),
-            )?,
-            pg_user_mapping: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_user_mapping.feather"
-                ))
-                .to_vec(),
-            )?,
+            pg_partitioned_table: Self::create_arrow_table(feather!("pg_partitioned_table"))?,
+            pg_policy: Self::create_arrow_table(feather!("pg_policy"))?,
+            pg_publication: Self::create_arrow_table(feather!("pg_publication"))?,
+            pg_publication_namespace: Self::create_arrow_table(feather!(
+                "pg_publication_namespace"
+            ))?,
+            pg_publication_rel: Self::create_arrow_table(feather!("pg_publication_rel"))?,
+            pg_replication_origin: Self::create_arrow_table(feather!("pg_replication_origin"))?,
+            pg_rewrite: Self::create_arrow_table(feather!("pg_rewrite"))?,
+            pg_seclabel: Self::create_arrow_table(feather!("pg_seclabel"))?,
+            pg_sequence: Self::create_arrow_table(feather!("pg_sequence"))?,
+            pg_shdepend: Self::create_arrow_table(feather!("pg_shdepend"))?,
+            pg_shdescription: Self::create_arrow_table(feather!("pg_shdescription"))?,
+            pg_shseclabel: Self::create_arrow_table(feather!("pg_shseclabel"))?,
+            pg_statistic: Self::create_arrow_table(feather!("pg_statistic"))?,
+            pg_statistic_ext: Self::create_arrow_table(feather!("pg_statistic_ext"))?,
+            pg_statistic_ext_data: Self::create_arrow_table(feather!("pg_statistic_ext_data"))?,
+            pg_subscription: Self::create_arrow_table(feather!("pg_subscription"))?,
+            pg_subscription_rel: Self::create_arrow_table(feather!("pg_subscription_rel"))?,
+            pg_tablespace: Self::create_arrow_table(feather!("pg_tablespace"))?,
+            pg_trigger: Self::create_arrow_table(feather!("pg_trigger"))?,
+            pg_user_mapping: Self::create_arrow_table(feather!("pg_user_mapping"))?,
 
-            pg_get_keywords: Self::create_arrow_table(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/pg_catalog_arrow_exports/pg_get_keywords.feather"
-                ))
-                .to_vec(),
-            )?,
+            pg_get_keywords: Self::create_arrow_table(feather!("pg_get_keywords"))?,
         };
 
         // pgvector support: expose the pgvector types (`vector`, `halfvec`) in
@@ -1077,7 +731,7 @@ impl PgCatalogStaticTables {
     }
 
     /// Create table from dumped arrow data
-    fn create_arrow_table(data_bytes: Vec<u8>) -> Result<Arc<ArrowTable>> {
+    fn create_arrow_table(data_bytes: &[u8]) -> Result<Arc<ArrowTable>> {
         ArrowTable::from_ipc_data(data_bytes).map(Arc::new)
     }
 }
@@ -1113,24 +767,36 @@ pub fn create_current_schemas_udf() -> ScalarUDF {
     )
 }
 
-pub fn create_current_schema_udf() -> ScalarUDF {
-    // Define the function implementation
-    let func = move |_args: &[ColumnarValue]| {
-        // Create a UTF8 array with a single value
-        let mut builder = StringBuilder::new();
-        builder.append_value("public");
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    // Wrap the implementation in a scalar function
+/// A UDF that ignores its arguments and always yields `value`.
+///
+/// Returning a [`ColumnarValue::Scalar`] is valid for any batch size: DataFusion
+/// broadcasts it to the number of input rows.
+pub(crate) fn constant_udf(
+    name: &str,
+    input_types: Vec<DataType>,
+    value: ScalarValue,
+    volatility: Volatility,
+) -> ScalarUDF {
+    let return_type = value.data_type();
     create_udf(
+        name,
+        input_types,
+        return_type,
+        volatility,
+        Arc::new(move |_: &[ColumnarValue]| Ok(ColumnarValue::Scalar(value.clone()))),
+    )
+}
+
+fn utf8(value: &str) -> ScalarValue {
+    ScalarValue::Utf8(Some(value.to_owned()))
+}
+
+pub fn create_current_schema_udf() -> ScalarUDF {
+    constant_udf(
         "current_schema",
         vec![],
-        DataType::Utf8,
+        utf8("public"),
         Volatility::Immutable,
-        Arc::new(func),
     )
 }
 
@@ -1138,190 +804,73 @@ pub fn create_current_database_udf(database_name: &str) -> ScalarUDF {
     // `current_database()` is fixed for the life of a connection in
     // PostgreSQL, so capture the catalog name the session was set up
     // with and return it verbatim.
-    let database_name = database_name.to_string();
-    // Define the function implementation
-    let func = move |_args: &[ColumnarValue]| {
-        // Create a UTF8 array with a single value
-        let mut builder = StringBuilder::new();
-        builder.append_value(&database_name);
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    // Wrap the implementation in a scalar function
-    create_udf(
+    constant_udf(
         "current_database",
         vec![],
-        DataType::Utf8,
+        utf8(database_name),
         Volatility::Immutable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_get_userbyid_udf() -> ScalarUDF {
-    // Define the function implementation
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let input = &args[0]; // User OID, but we'll ignore for now
-
-        // Create a UTF8 array with default user name
-        let mut builder = StringBuilder::new();
-        for _ in 0..input.len() {
-            builder.append_value("postgres");
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    // Wrap the implementation in a scalar function
-    create_udf(
+    constant_udf(
         "pg_get_userbyid",
         vec![DataType::Int32],
-        DataType::Utf8,
+        utf8("postgres"),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_table_is_visible() -> ScalarUDF {
-    // Define the function implementation
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let input = &args[0]; // Table OID
-
-        // Always return true
-        let mut builder = BooleanBuilder::new();
-        for _ in 0..input.len() {
-            builder.append_value(true);
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    // Wrap the implementation in a scalar function
-    create_udf(
+    constant_udf(
         "pg_table_is_visible",
         vec![DataType::Int32],
-        DataType::Boolean,
+        ScalarValue::Boolean(Some(true)),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_session_user_udf() -> ScalarUDF {
-    let func = move |_args: &[ColumnarValue]| {
-        let mut builder = StringBuilder::new();
-        // TODO: return real user
-        builder.append_value("postgres");
-
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
-        "session_user",
-        vec![],
-        DataType::Utf8,
-        Volatility::Stable,
-        Arc::new(func),
-    )
+    // TODO: return real user
+    constant_udf("session_user", vec![], utf8("postgres"), Volatility::Stable)
 }
 
 pub fn create_pg_get_partkeydef_udf() -> ScalarUDF {
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let oid = &args[0];
-
-        let mut builder = StringBuilder::new();
-        for _ in 0..oid.len() {
-            builder.append_value("");
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
+    constant_udf(
         "pg_get_partkeydef",
         vec![DataType::Utf8],
-        DataType::Utf8,
+        utf8(""),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_relation_is_publishable_udf() -> ScalarUDF {
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let oid = &args[0];
-
-        let mut builder = BooleanBuilder::new();
-        for _ in 0..oid.len() {
-            builder.append_value(true);
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
+    constant_udf(
         "pg_relation_is_publishable",
         vec![DataType::Int32],
-        DataType::Boolean,
+        ScalarValue::Boolean(Some(true)),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_get_statisticsobjdef_columns_udf() -> ScalarUDF {
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let oid = &args[0];
-
-        let mut builder = StringBuilder::new();
-        for _ in 0..oid.len() {
-            builder.append_null();
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
+    constant_udf(
         "pg_get_statisticsobjdef_columns",
         vec![DataType::Int32],
-        DataType::Utf8,
+        ScalarValue::Utf8(None),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_encoding_to_char_udf() -> ScalarUDF {
     let func = move |args: &[ColumnarValue]| {
         let args = ColumnarValue::values_to_arrays(args)?;
-        let encoding = &args[0].as_primitive::<Int32Type>();
-
-        let mut builder = StringBuilder::new();
-        for i in 0..encoding.len() {
-            if encoding.value(i) == 6 {
-                builder.append_value("UTF-8");
-            } else {
-                builder.append_null();
-            }
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
+        let names: StringArray = args[0]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .map(|encoding| (encoding == Some(6)).then_some("UTF-8"))
+            .collect();
+        Ok(ColumnarValue::Array(Arc::new(names)))
     };
 
     create_udf(
@@ -1336,88 +885,38 @@ pub fn create_pg_encoding_to_char_udf() -> ScalarUDF {
 const BACKEND_PID: i32 = 1;
 
 pub fn create_pg_backend_pid_udf() -> ScalarUDF {
-    let func = move |_args: &[ColumnarValue]| {
-        let mut builder = Int32Builder::new();
-        builder.append_value(BACKEND_PID);
-        let array: ArrayRef = Arc::new(builder.finish());
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
+    constant_udf(
         "pg_backend_pid",
         vec![],
-        DataType::Int32,
+        ScalarValue::Int32(Some(BACKEND_PID)),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_relation_size_udf() -> ScalarUDF {
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let oids = &args[0].as_primitive::<Int32Type>();
-
-        let mut builder = Int32Builder::new();
-        for _ in 0..oids.len() {
-            builder.append_value(0);
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
+    constant_udf(
         "pg_relation_size",
         vec![DataType::Int32],
-        DataType::Int32,
+        ScalarValue::Int32(Some(0)),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_total_relation_size_udf() -> ScalarUDF {
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let oids = &args[0].as_primitive::<Int32Type>();
-
-        let mut builder = Int32Builder::new();
-        for _ in 0..oids.len() {
-            builder.append_value(0);
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
+    constant_udf(
         "pg_total_relation_size",
         vec![DataType::Int32],
-        DataType::Int32,
+        ScalarValue::Int32(Some(0)),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
 pub fn create_pg_stat_get_numscans() -> ScalarUDF {
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let index_rel_id = &args[0].as_primitive::<Int32Type>();
-
-        let mut builder = Int32Builder::new();
-        for _ in 0..index_rel_id.len() {
-            builder.append_value(0);
-        }
-
-        let array: ArrayRef = Arc::new(builder.finish());
-        Ok(ColumnarValue::Array(array))
-    };
-
-    create_udf(
+    constant_udf(
         "pg_stat_get_numscans",
         vec![DataType::Int32],
-        DataType::Int32,
+        ScalarValue::Int32(Some(0)),
         Volatility::Stable,
-        Arc::new(func),
     )
 }
 
@@ -1425,18 +924,6 @@ pub fn create_pg_get_constraintdef() -> ScalarUDF {
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct GetConstraintDefUDF {
         signature: Signature,
-    }
-
-    impl GetConstraintDefUDF {
-        fn new() -> Self {
-            let type_signature = TypeSignature::OneOf(vec![
-                TypeSignature::Exact(vec![DataType::Int32]),
-                TypeSignature::Exact(vec![DataType::Int32, DataType::Boolean]),
-            ]);
-
-            let signature = Signature::new(type_signature, Volatility::Stable);
-            GetConstraintDefUDF { signature }
-        }
     }
 
     impl ScalarUDFImpl for GetConstraintDefUDF {
@@ -1452,44 +939,30 @@ pub fn create_pg_get_constraintdef() -> ScalarUDF {
             Ok(DataType::Utf8)
         }
 
-        fn invoke_with_args(
-            &self,
-            args: datafusion::logical_expr::ScalarFunctionArgs,
-        ) -> Result<ColumnarValue> {
-            let args = ColumnarValue::values_to_arrays(&args.args)?;
-            let oids = &args[0].as_primitive::<Int32Type>();
-
-            let mut builder = StringBuilder::new();
-            for _ in 0..oids.len() {
-                builder.append_value("");
-            }
-
-            let array: ArrayRef = Arc::new(builder.finish());
-            Ok(ColumnarValue::Array(array))
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(ColumnarValue::Scalar(utf8("")))
         }
     }
 
-    GetConstraintDefUDF::new().into()
+    GetConstraintDefUDF {
+        signature: Signature::one_of(
+            vec![
+                TypeSignature::Exact(vec![DataType::Int32]),
+                TypeSignature::Exact(vec![DataType::Int32, DataType::Boolean]),
+            ],
+            Volatility::Stable,
+        ),
+    }
+    .into()
 }
 
 pub fn create_pg_get_partition_ancestors_udf() -> ScalarUDF {
-    let func = move |args: &[ColumnarValue]| {
-        let args = ColumnarValue::values_to_arrays(args)?;
-        let string_array = args[0].as_string::<i32>();
-
-        let mut builder = StringBuilder::new();
-        string_array.iter().for_each(|i| builder.append_option(i));
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
-    };
-
     create_udf(
         "pg_partition_ancestors",
         vec![DataType::Utf8],
         DataType::Utf8,
         Volatility::Stable,
-        Arc::new(func),
+        Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
     )
 }
 
@@ -1828,485 +1301,12 @@ mod test {
 
     #[test]
     fn test_load_arrow_data() {
-        let table = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_aggregate.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
+        let table =
+            ArrowTable::from_ipc_data(feather!("pg_aggregate")).expect("Failed to load ipc data");
 
         assert_eq!(table.schema.fields.len(), 22);
         assert_eq!(table.data.len(), 1);
 
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_aggregate.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_am.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_amop.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_amproc.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_cast.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_collation.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_conversion.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_language.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_opclass.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_operator.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_opfamily.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_proc.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_range.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_ts_config.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_ts_dict.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_ts_parser.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_ts_template.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_type.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_attrdef.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_auth_members.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_authid.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_constraint.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_db_role_setting.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_default_acl.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_depend.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_description.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_enum.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_event_trigger.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_extension.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_foreign_data_wrapper.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_foreign_server.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_foreign_table.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_index.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_inherits.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_init_privs.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_largeobject.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_largeobject_metadata.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_partitioned_table.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_policy.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_publication.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_publication_namespace.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_publication_rel.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_replication_origin.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_rewrite.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_seclabel.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_sequence.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_shdepend.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_shdescription.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_shseclabel.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_statistic.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_statistic_ext.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_statistic_ext_data.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_subscription.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_subscription_rel.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_tablespace.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_trigger.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_user_mapping.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
-        let _ = ArrowTable::from_ipc_data(
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/pg_catalog_arrow_exports/pg_get_keywords.feather"
-            ))
-            .to_vec(),
-        )
-        .expect("Failed to load ipc data");
+        PgCatalogStaticTables::try_new().expect("Failed to load ipc data");
     }
 }
