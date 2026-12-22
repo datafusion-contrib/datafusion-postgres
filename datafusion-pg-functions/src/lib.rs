@@ -189,11 +189,16 @@ pub(crate) fn register_udfs(
     registry: &mut dyn FunctionRegistry,
     udfs: impl IntoIterator<Item = datafusion::logical_expr::ScalarUDF>,
 ) -> usize {
-    udfs.into_iter()
-        .map(|udf| {
-            let _ = registry.register_udf(udf.into());
-        })
-        .count()
+    let mut count = 0;
+    for udf in udfs {
+        // `register_udf` replaces same-name functions rather than failing; it
+        // only errors for registries that do not support registration, in
+        // which case skipping keeps registration best-effort.
+        if registry.register_udf(udf.into()).is_ok() {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]

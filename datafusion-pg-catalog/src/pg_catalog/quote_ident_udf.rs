@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::common::exec_err;
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
@@ -120,10 +121,7 @@ impl ScalarUDFImpl for ParseIdentUDF {
                     }
                     Err(_) => {
                         if strict {
-                            return Err(datafusion::error::DataFusionError::Execution(format!(
-                                "invalid identifier: {}",
-                                ident
-                            )));
+                            return exec_err!("invalid identifier: {}", ident);
                         } else {
                             // In non-strict mode, return empty array for invalid identifiers
                             builder.append(true);

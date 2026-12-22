@@ -15,6 +15,7 @@ use std::sync::Arc;
 use arrow_pg::datatypes::PgVectorKind;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::not_impl_err;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::scalar::ScalarValue;
 
@@ -139,9 +140,7 @@ fn default_scalar(data_type: &DataType) -> Result<ScalarValue> {
         DataType::Utf8 => ScalarValue::Utf8(Some(String::new())),
         DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(String::new())),
         other => {
-            return Err(DataFusionError::NotImplemented(format!(
-                "no default catalog scalar for {other:?}"
-            )));
+            return not_impl_err!("no default catalog scalar for {other:?}");
         }
     })
 }

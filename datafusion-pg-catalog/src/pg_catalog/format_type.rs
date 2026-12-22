@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use datafusion::common::internal_err;
 use datafusion::{
     arrow::{
         array::{Array, PrimitiveArray, StringBuilder},
@@ -24,10 +25,10 @@ pub(crate) fn format_type_impl(args: &[ColumnarValue]) -> Result<ColumnarValue, 
             &PrimitiveArray::<Int32Type>::from_iter(oid_i64.iter().map(|v| v.map(|x| x as i32)))
         }
         _ => {
-            return Err(DataFusionError::Internal(format!(
+            return internal_err!(
                 "Unexpected oid type in format_type: {}",
                 args[0].data_type()
-            )));
+            );
         }
     };
 
@@ -38,10 +39,10 @@ pub(crate) fn format_type_impl(args: &[ColumnarValue]) -> Result<ColumnarValue, 
             &PrimitiveArray::<Int32Type>::from_iter(oid_i64.iter().map(|v| v.map(|x| x as i32)))
         }
         _ => {
-            return Err(DataFusionError::Internal(format!(
+            return internal_err!(
                 "Unexpected oid type in format_type: {}",
                 args[1].data_type()
-            )));
+            );
         }
     };
 

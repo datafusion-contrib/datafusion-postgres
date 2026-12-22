@@ -34,7 +34,7 @@ use std::fmt::Write;
 use std::iter::Peekable;
 use std::str::Chars;
 
-use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err, plan_err};
+use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err, plan_err};
 use datafusion::functions::utils::make_scalar_function;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
@@ -110,9 +110,7 @@ fn pg_format(fmt: &str, args: &[Option<&str>]) -> Result<String> {
         if !digit_buf.is_empty() && chars.peek() == Some(&'$') {
             chars.next();
             let n: usize = digit_buf.parse().map_err(|_| {
-                DataFusionError::Execution(format!(
-                    "format: invalid positional index '{digit_buf}'"
-                ))
+                exec_datafusion_err!("format: invalid positional index '{digit_buf}'")
             })?;
             if n == 0 {
                 return exec_err!("format: positional index must be >= 1");
@@ -139,31 +137,29 @@ fn pg_format(fmt: &str, args: &[Option<&str>]) -> Result<String> {
             } else if chars.peek() == Some(&'*') {
                 chars.next();
                 let warg = args.get(next_auto()).copied().ok_or_else(|| {
-                    DataFusionError::Execution("format: '*' width requires an argument".into())
+                    exec_datafusion_err!("format: '*' width requires an argument")
                 })?;
                 let wv = warg.ok_or_else(|| {
-                    DataFusionError::Execution("format: '*' width argument must not be NULL".into())
+                    exec_datafusion_err!("format: '*' width argument must not be NULL")
                 })?;
                 let wn: i64 = wv.parse().map_err(|_| {
-                    DataFusionError::Execution(format!(
-                        "format: '*' width must be an integer, got {wv:?}"
-                    ))
+                    exec_datafusion_err!("format: '*' width must be an integer, got {wv:?}")
                 })?;
                 left_align |= wn < 0;
                 width = Some(wn.unsigned_abs() as usize);
             }
         }
 
-        let spec = chars.next().ok_or_else(|| {
-            DataFusionError::Execution("format: incomplete format specifier".into())
-        })?;
+        let spec = chars
+            .next()
+            .ok_or_else(|| exec_datafusion_err!("format: incomplete format specifier"))?;
         let arg_i = pos_idx.unwrap_or_else(&mut next_auto);
         let val = args.get(arg_i).ok_or_else(|| {
-            DataFusionError::Execution(format!(
+            exec_datafusion_err!(
                 "format: too few arguments (need at least {}, got {})",
                 arg_i + 1,
                 args.len()
-            ))
+            )
         })?;
         let formatted = format_spec(spec, *val)?;
         // `{:<w$}` pads by char count, like Postgres. Writing to a `String`

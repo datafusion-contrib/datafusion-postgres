@@ -24,7 +24,7 @@
 
 use datafusion::arrow::array::{BooleanArray, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err};
+use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion::logical_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 use icu_casemap::CaseMapper;
 use icu_properties::CodePointMapData;
@@ -138,9 +138,8 @@ simple_udf!(
 /// `\n`, `\\` and short `\+` forms — is an error, not a pass-through.
 fn decode_unistr(s: &str) -> Result<String> {
     fn push_codepoint(out: &mut String, cp: u32) -> Result<()> {
-        let c = char::from_u32(cp).ok_or_else(|| {
-            DataFusionError::Execution(format!("unistr: invalid Unicode codepoint U+{cp:04X}"))
-        })?;
+        let c = char::from_u32(cp)
+            .ok_or_else(|| exec_datafusion_err!("unistr: invalid Unicode codepoint U+{cp:04X}"))?;
         out.push(c);
         Ok(())
     }
@@ -179,10 +178,10 @@ fn decode_unistr(s: &str) -> Result<String> {
                 push_codepoint(&mut out, take_hex(&mut chars, 3, first)?)?;
             }
             other => {
-                return Err(DataFusionError::Execution(format!(
+                return exec_err!(
                     "unistr: invalid Unicode escape \\{other:?}; escapes must be \
                      \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX"
-                )));
+                );
             }
         }
     }
