@@ -42,7 +42,7 @@ use datafusion::common::Result;
 use datafusion::logical_expr::planner::TypePlanner;
 use datafusion::sql::sqlparser::ast::{DataType as SQLDataType, ObjectNamePart};
 
-use crate::pg_catalog::oid_field::{self, OID_ALIAS_TYPE_NAMES};
+use crate::pg_catalog::oid_field::is_oid_alias;
 
 /// Recognize Postgres type names DataFusion rejects and map them to Arrow
 /// types/metadata at planning time.
@@ -65,7 +65,7 @@ impl PgOidTypePlanner {
     /// did was replaced by `RewriteRegCastToSubquery` in the SQL layer), so
     /// the stamp is pure liability. See upstream datafusion#22079 /
     /// datafusion#23169 for the underlying logical/physical divergence.
-    fn oid_field(_kind: &str) -> Arc<Field> {
+    fn oid_field() -> Arc<Field> {
         Arc::new(Field::new("", DataType::Int32, true))
     }
 
@@ -86,13 +86,14 @@ impl PgOidTypePlanner {
         Some(ident.value.to_lowercase())
     }
 
-    /// The oid-alias kind for a SQL type, if it is one we handle.
-    fn kind_for(sql_type: &SQLDataType) -> Option<String> {
+    /// Whether a SQL type is an oid alias (`regclass`, `oid`, ...).
+    fn is_oid_alias_type(sql_type: &SQLDataType) -> bool {
         match sql_type {
-            SQLDataType::Regclass => Some(oid_field::kind::REGCLASS.to_string()),
-            SQLDataType::Custom(_, _) => Self::custom_type_name(sql_type)
-                .filter(|n| OID_ALIAS_TYPE_NAMES.contains(&n.as_str())),
-            _ => None,
+            SQLDataType::Regclass => true,
+            SQLDataType::Custom(_, _) => {
+                Self::custom_type_name(sql_type).is_some_and(|n| is_oid_alias(&n))
+            }
+            _ => false,
         }
     }
 
@@ -199,12 +200,11 @@ impl TypePlanner for PgOidTypePlanner {
         if let Some(field) = Self::vector_field(sql_type) {
             return Ok(Some(field));
         }
-        // 1. Scalar oid-alias types (regclass, oid, ...) -> int4 with kind
-        //    metadata. Arrays of these (`regtype[]`) are handled by DataFusion
+        // 1. Scalar oid-alias types (regclass, oid, ...) -> plain int4. Arrays of these (`regtype[]`) are handled by DataFusion
         //    recursing into this planner for the element type, so no Array arm
         //    is needed here.
-        if let Some(kind) = Self::kind_for(sql_type) {
-            return Ok(Some(Self::oid_field(&kind)));
+        if Self::is_oid_alias_type(sql_type) {
+            return Ok(Some(Self::oid_field()));
         }
         // 2. pg_catalog-qualified builtins (pg_catalog.text, pg_catalog.int2,
         //    ...). sqlparser represents these as `Custom`, which DataFusion

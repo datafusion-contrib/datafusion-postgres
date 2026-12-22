@@ -19,7 +19,7 @@ use datafusion::arrow::datatypes::{DataType, Field};
 ///
 /// Example: a `relnamespace Int32` column carries
 /// `{ "pg.oid_alias": "regnamespace" }`.
-pub const OID_ALIAS_KEY: &str = "pg.oid_alias";
+pub use arrow_pg::datatypes::PG_OID_ALIAS_KEY as OID_ALIAS_KEY;
 
 /// The supported oid-alias "kinds", stored as the value under [`OID_ALIAS_KEY`].
 pub mod kind {
@@ -35,46 +35,21 @@ pub mod kind {
     pub const REGPROC: &str = "regproc";
 }
 
-/// Every Postgres oid-alias type name this crate recognizes.
+/// Whether `name` is a Postgres oid-alias type name (`oid`, `regclass`, ...).
 ///
-/// This is the **single source of truth** for:
-///  * the `pg.oid_alias` metadata value stamped on Int32 catalog columns (see
-///    [`oid_field`]) and embedded in the pg_catalog feather exports, and
-///  * the set of oid-alias cast type names accepted by the `PgOidTypePlanner`
-///    SQL type planner (so DataFusion's `sql_to_plan` maps them to int4 oids
-///    carrying this metadata instead of rejecting them as unsupported types).
-///
-/// The oid-coercion analyzer rule then reads the metadata (on the column or
-/// on the cast's target field) to resolve string comparisons the way Postgres
-/// does. The
-/// [`kind`] named constants anchor the subset that the dynamic catalog tables
-/// use and that have name-lookup support (`regclass`/`regnamespace`/`regproc`);
-/// the remainder are numeric-resolution-only.
-pub const OID_ALIAS_TYPE_NAMES: &[&str] = &[
-    kind::OID,
-    kind::REGPROC,
-    "regprocedure",
-    "regoper",
-    "regoperator",
-    kind::REGCLASS,
-    kind::REGTYPE,
-    kind::REGNAMESPACE,
-    "regrole",
-    "regconfig",
-    "regdictionary",
-    "regcollation",
-];
+/// Delegates to arrow-pg's wire-type mapping so the names accepted here are
+/// exactly the ones the wire layer can encode.
+pub fn is_oid_alias(name: &str) -> bool {
+    arrow_pg::datatypes::pg_type_for_alias_kind(name).is_some()
+}
 
 /// Build an `Int32` [`Field`] for an oid / oid-alias column, annotated with
 /// metadata so the oid-coercion analyzer rule can recognize it.
 ///
-/// `kind` should be one of the names in [`OID_ALIAS_TYPE_NAMES`] (e.g.
+/// `kind` should satisfy [`is_oid_alias`] (e.g.
 /// [`kind::REGNAMESPACE`]).
 pub fn oid_field(name: impl Into<String>, kind: &str, nullable: bool) -> Field {
-    debug_assert!(
-        OID_ALIAS_TYPE_NAMES.contains(&kind),
-        "unknown oid-alias kind: {kind}"
-    );
+    debug_assert!(is_oid_alias(kind), "unknown oid-alias kind: {kind}");
     Field::new(name, DataType::Int32, nullable).with_metadata(HashMap::from([(
         OID_ALIAS_KEY.to_string(),
         kind.to_string(),

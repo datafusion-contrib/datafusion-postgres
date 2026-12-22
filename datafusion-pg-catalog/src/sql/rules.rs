@@ -841,38 +841,23 @@ impl VisitorMut for RemoveSubqueryFromProjectionVisitor {
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         if let SetExpr::Select(select) = query.body.as_mut() {
             for projection in &mut select.projection {
-                match projection {
-                    SelectItem::UnnamedExpr(expr) => {
-                        if let Expr::Subquery(subquery) = expr {
-                            if self.has_correlation(subquery) {
-                                *expr = Expr::Value(Value::Null.with_empty_span());
-                            } else if !self.has_limit(subquery) {
-                                subquery.limit_clause = Some(LimitClause::LimitOffset {
-                                    limit: Some(Expr::Value(
-                                        Value::Number("1".to_string(), false).with_empty_span(),
-                                    )),
-                                    offset: None,
-                                    limit_by: vec![],
-                                });
-                            }
-                        }
+                let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) =
+                    projection
+                else {
+                    continue;
+                };
+                if let Expr::Subquery(subquery) = expr {
+                    if self.has_correlation(subquery) {
+                        *expr = Expr::Value(Value::Null.with_empty_span());
+                    } else if !self.has_limit(subquery) {
+                        subquery.limit_clause = Some(LimitClause::LimitOffset {
+                            limit: Some(Expr::Value(
+                                Value::Number("1".to_string(), false).with_empty_span(),
+                            )),
+                            offset: None,
+                            limit_by: vec![],
+                        });
                     }
-                    SelectItem::ExprWithAlias { expr, .. } => {
-                        if let Expr::Subquery(subquery) = expr {
-                            if self.has_correlation(subquery) {
-                                *expr = Expr::Value(Value::Null.with_empty_span());
-                            } else if !self.has_limit(subquery) {
-                                subquery.limit_clause = Some(LimitClause::LimitOffset {
-                                    limit: Some(Expr::Value(
-                                        Value::Number("1".to_string(), false).with_empty_span(),
-                                    )),
-                                    offset: None,
-                                    limit_by: vec![],
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         }

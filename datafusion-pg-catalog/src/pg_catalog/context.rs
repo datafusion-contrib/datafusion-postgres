@@ -27,12 +27,12 @@ where
 {
     // retrieve all database role names
     async fn roles(&self) -> Vec<String> {
-        self.roles().await
+        (**self).roles().await
     }
 
     // retrieve database role information
     async fn role(&self, name: &str) -> Option<Role> {
-        self.role(name).await
+        (**self).role(name).await
     }
 }
 
