@@ -88,30 +88,24 @@ where
     T::try_from(value).map_err(|_| out_of_range_error("INT", value, target))
 }
 
+/// [`checked_int_cast`] lifted to an optional value.
+fn checked_int_cast_opt<T>(value: Option<i64>, target: &DataType) -> PgWireResult<Option<T>>
+where
+    T: TryFrom<i64>,
+{
+    value.map(|n| checked_int_cast(n, target)).transpose()
+}
+
 fn coerce_int_value(value: Option<i64>, target: &DataType) -> PgWireResult<ScalarValue> {
     match target {
-        DataType::Int8 => Ok(ScalarValue::Int8(
-            value.map(|n| checked_int_cast(n, target)).transpose()?,
-        )),
-        DataType::Int16 => Ok(ScalarValue::Int16(
-            value.map(|n| checked_int_cast(n, target)).transpose()?,
-        )),
-        DataType::Int32 => Ok(ScalarValue::Int32(
-            value.map(|n| checked_int_cast(n, target)).transpose()?,
-        )),
+        DataType::Int8 => Ok(ScalarValue::Int8(checked_int_cast_opt(value, target)?)),
+        DataType::Int16 => Ok(ScalarValue::Int16(checked_int_cast_opt(value, target)?)),
+        DataType::Int32 => Ok(ScalarValue::Int32(checked_int_cast_opt(value, target)?)),
         DataType::Int64 => Ok(ScalarValue::Int64(value)),
-        DataType::UInt8 => Ok(ScalarValue::UInt8(
-            value.map(|n| checked_int_cast(n, target)).transpose()?,
-        )),
-        DataType::UInt16 => Ok(ScalarValue::UInt16(
-            value.map(|n| checked_int_cast(n, target)).transpose()?,
-        )),
-        DataType::UInt32 => Ok(ScalarValue::UInt32(
-            value.map(|n| checked_int_cast(n, target)).transpose()?,
-        )),
-        DataType::UInt64 => Ok(ScalarValue::UInt64(
-            value.map(|n| checked_int_cast(n, target)).transpose()?,
-        )),
+        DataType::UInt8 => Ok(ScalarValue::UInt8(checked_int_cast_opt(value, target)?)),
+        DataType::UInt16 => Ok(ScalarValue::UInt16(checked_int_cast_opt(value, target)?)),
+        DataType::UInt32 => Ok(ScalarValue::UInt32(checked_int_cast_opt(value, target)?)),
+        DataType::UInt64 => Ok(ScalarValue::UInt64(checked_int_cast_opt(value, target)?)),
         DataType::Float32 => Ok(ScalarValue::Float32(value.map(|n| n as f32))),
         DataType::Float64 => Ok(ScalarValue::Float64(value.map(|n| n as f64))),
         DataType::Timestamp(TimeUnit::Second, _) => Ok(ScalarValue::TimestampSecond(value, None)),
@@ -151,32 +145,24 @@ where
     T::try_from(n).map_err(|_| out_of_range_error("FLOAT", n, target))
 }
 
+/// [`checked_float_cast`] lifted to an optional value.
+fn checked_float_cast_opt<T>(value: Option<f64>, target: &DataType) -> PgWireResult<Option<T>>
+where
+    T: TryFrom<i64>,
+{
+    value.map(|n| checked_float_cast(n, target)).transpose()
+}
+
 fn coerce_float_value(value: Option<f64>, target: &DataType) -> PgWireResult<ScalarValue> {
     match target {
-        DataType::Int8 => Ok(ScalarValue::Int8(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
-        DataType::Int16 => Ok(ScalarValue::Int16(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
-        DataType::Int32 => Ok(ScalarValue::Int32(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
-        DataType::Int64 => Ok(ScalarValue::Int64(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
-        DataType::UInt8 => Ok(ScalarValue::UInt8(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
-        DataType::UInt16 => Ok(ScalarValue::UInt16(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
-        DataType::UInt32 => Ok(ScalarValue::UInt32(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
-        DataType::UInt64 => Ok(ScalarValue::UInt64(
-            value.map(|n| checked_float_cast(n, target)).transpose()?,
-        )),
+        DataType::Int8 => Ok(ScalarValue::Int8(checked_float_cast_opt(value, target)?)),
+        DataType::Int16 => Ok(ScalarValue::Int16(checked_float_cast_opt(value, target)?)),
+        DataType::Int32 => Ok(ScalarValue::Int32(checked_float_cast_opt(value, target)?)),
+        DataType::Int64 => Ok(ScalarValue::Int64(checked_float_cast_opt(value, target)?)),
+        DataType::UInt8 => Ok(ScalarValue::UInt8(checked_float_cast_opt(value, target)?)),
+        DataType::UInt16 => Ok(ScalarValue::UInt16(checked_float_cast_opt(value, target)?)),
+        DataType::UInt32 => Ok(ScalarValue::UInt32(checked_float_cast_opt(value, target)?)),
+        DataType::UInt64 => Ok(ScalarValue::UInt64(checked_float_cast_opt(value, target)?)),
         DataType::Float32 => Ok(ScalarValue::Float32(value.map(|n| n as f32))),
         DataType::Float64 => Ok(ScalarValue::Float64(value)),
         _ => Err(invalid_parameter_error(format!(
@@ -249,37 +235,43 @@ fn coerce_timestamptz_value(
 
 fn coerce_interval_value(value: Option<Interval>, target: &DataType) -> PgWireResult<ScalarValue> {
     match target {
-        DataType::Interval(IntervalUnit::YearMonth) => Ok(match value {
-            Some(i) => {
-                if i.days != 0 || i.microseconds != 0 {
-                    return Err(invalid_parameter_error(
-                        "Cannot coerce INTERVAL with days or time components to YearMonth interval",
-                    ));
-                }
-                ScalarValue::IntervalYearMonth(Some(i.months))
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            let Some(i) = value else {
+                return Ok(ScalarValue::IntervalYearMonth(None));
+            };
+            if i.days != 0 || i.microseconds != 0 {
+                return Err(invalid_parameter_error(
+                    "Cannot coerce INTERVAL with days or time components to YearMonth interval",
+                ));
             }
-            None => ScalarValue::IntervalYearMonth(None),
-        }),
-        DataType::Interval(IntervalUnit::DayTime) => Ok(match value {
-            Some(i) => {
-                if i.months != 0 {
-                    return Err(invalid_parameter_error(
-                        "Cannot coerce INTERVAL with months component to DayTime interval",
-                    ));
-                }
-                if i.microseconds % 1000 != 0 {
-                    return Err(invalid_parameter_error(
-                        "Cannot coerce INTERVAL with sub-millisecond precision to DayTime interval",
-                    ));
-                }
-                ScalarValue::new_interval_dt(i.days, (i.microseconds / 1000) as i32)
+            Ok(ScalarValue::IntervalYearMonth(Some(i.months)))
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            let Some(i) = value else {
+                return Ok(ScalarValue::IntervalDayTime(None));
+            };
+            if i.months != 0 {
+                return Err(invalid_parameter_error(
+                    "Cannot coerce INTERVAL with months component to DayTime interval",
+                ));
             }
-            None => ScalarValue::IntervalDayTime(None),
-        }),
-        DataType::Interval(IntervalUnit::MonthDayNano) | DataType::Duration(_) => Ok(match value {
-            Some(i) => ScalarValue::new_interval_mdn(i.months, i.days, i.microseconds * 1_000i64),
-            None => ScalarValue::IntervalMonthDayNano(None),
-        }),
+            if i.microseconds % 1000 != 0 {
+                return Err(invalid_parameter_error(
+                    "Cannot coerce INTERVAL with sub-millisecond precision to DayTime interval",
+                ));
+            }
+            Ok(ScalarValue::new_interval_dt(
+                i.days,
+                (i.microseconds / 1000) as i32,
+            ))
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) | DataType::Duration(_) => {
+            Ok(if let Some(i) = value {
+                ScalarValue::new_interval_mdn(i.months, i.days, i.microseconds * 1_000i64)
+            } else {
+                ScalarValue::IntervalMonthDayNano(None)
+            })
+        }
         _ => Err(invalid_parameter_error(format!(
             "Cannot coerce INTERVAL to {:?}",
             target
@@ -531,12 +523,10 @@ impl<'a> postgres_types::FromSql<'a> for OidParam {
         _ty: &Type,
         raw: &'a [u8],
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        if raw.len() != 4 {
-            return Err("oid parameter must be exactly 4 bytes".into());
-        }
-        Ok(OidParam(i32::from_be_bytes([
-            raw[0], raw[1], raw[2], raw[3],
-        ])))
+        let bytes = raw
+            .try_into()
+            .map_err(|_| "oid parameter must be exactly 4 bytes")?;
+        Ok(OidParam(i32::from_be_bytes(bytes)))
     }
 
     fn accepts(ty: &Type) -> bool {
@@ -685,23 +675,14 @@ impl VectorParam {
 /// `datafusion-postgres`. It rejects malformed input and non-finite elements
 /// (`inf`/`NaN`), which cannot be re-rendered as valid SQL number literals.
 pub fn parse_vector_text(text: &str) -> Option<Vec<f32>> {
-    let text = text.trim();
-    if !(text.starts_with('[') && text.ends_with(']') && text.len() >= 2) {
-        return None;
-    }
-    let inner = &text[1..text.len() - 1];
+    let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?;
     if inner.trim().is_empty() {
         return None;
     }
-    let mut values = Vec::new();
-    for part in inner.split(',') {
-        let value: f32 = part.trim().parse().ok()?;
-        if !value.is_finite() {
-            return None;
-        }
-        values.push(value);
-    }
-    Some(values)
+    inner
+        .split(',')
+        .map(|part| part.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect()
 }
 
 #[cfg(feature = "pgvector")]
@@ -739,15 +720,13 @@ fn vector_param_to_scalar(
 ) -> PgWireResult<ScalarValue> {
     use datafusion::arrow::array::{FixedSizeListArray, Float32Array};
     use datafusion::arrow::compute::cast;
-    use datafusion::arrow::datatypes::Field as ArrowField;
-    use datafusion::common::utils::SingleRowListArrayBuilder;
 
     let (dim, inner) = match target {
         DataType::FixedSizeList(field, n) => (*n as usize, field.clone()),
         DataType::List(field) => (0, field.clone()),
         _ => (
             0,
-            Arc::new(ArrowField::new_list_field(kind.element_type(), true)),
+            Arc::new(Field::new_list_field(kind.element_type(), true)),
         ),
     };
 
@@ -834,7 +813,7 @@ where
         // overrides (oid-alias, pgvector) that the physical Arrow mapping
         // would otherwise lose.
         if let Some(ty) = pg_type_hint {
-            Ok(ty.clone())
+            Ok(ty)
         } else if let Some(ty) = server_type
             && *ty != Type::UNKNOWN
         {
@@ -849,7 +828,7 @@ where
     let param_len = portal.parameter_len();
     let mut deserialized_params = Vec::with_capacity(param_len);
     for i in 0..param_len {
-        let inferenced_type = inferenced_types.get(i).and_then(|v| v.to_owned());
+        let inferenced_type = inferenced_types.get(i).copied().flatten();
         let server_type = server_types.get(i).and_then(|t| *t);
         let pg_type = get_pg_type(
             server_type,
@@ -1000,7 +979,7 @@ fn unknown_param_value<S: Clone>(
         .split(',')
         .map(|s| Some(s.trim().to_string()))
         .collect();
-    list_param_value(Some(items), |v| Ok(ScalarValue::Utf8(v)), |_| {})
+    list_param_value(Some(items), |v| Ok(ScalarValue::Utf8(v)), no_extension)
 }
 
 #[cfg(test)]

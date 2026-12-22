@@ -38,8 +38,7 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
     let datatype = match arrow_type {
         DataType::Null => Type::UNKNOWN,
         DataType::Boolean => Type::BOOL,
-        DataType::Int8 => Type::INT2,
-        DataType::Int16 | DataType::UInt8 => Type::INT2,
+        DataType::Int8 | DataType::Int16 | DataType::UInt8 => Type::INT2,
         DataType::Int32 | DataType::UInt16 => Type::INT4,
         DataType::Int64 | DataType::UInt32 => Type::INT8,
         DataType::UInt64 => Type::NUMERIC,
@@ -63,12 +62,14 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Type::TEXT,
         DataType::Dictionary(_, value_type) => into_pg_type(value_type.as_ref())?,
         DataType::Struct(fields) => {
-            let name: String = fields
-                .iter()
-                .map(|x| x.name().clone())
-                .reduce(|a, b| a + ", " + &b)
-                .map(|x| format!("({x})"))
-                .unwrap_or("()".to_string());
+            let name = format!(
+                "({})",
+                fields
+                    .iter()
+                    .map(|x| x.name().as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             let kind = Kind::Composite(
                 fields
                     .iter()
@@ -351,27 +352,19 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         // TODO: there is no fixed Geometry/Geography type id, here we use text
         // for placeholder.
         #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::PointType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::LineStringType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::PolygonType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::MultiPointType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::MultiLineStringType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::MultiPolygonType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::GeometryCollectionType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::GeometryType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::RectType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::WktType::NAME) => Ok(Type::TEXT),
-        #[cfg(feature = "postgis")]
-        Some(geoarrow_schema::WkbType::NAME) => Ok(Type::TEXT),
+        Some(
+            geoarrow_schema::PointType::NAME
+            | geoarrow_schema::LineStringType::NAME
+            | geoarrow_schema::PolygonType::NAME
+            | geoarrow_schema::MultiPointType::NAME
+            | geoarrow_schema::MultiLineStringType::NAME
+            | geoarrow_schema::MultiPolygonType::NAME
+            | geoarrow_schema::GeometryCollectionType::NAME
+            | geoarrow_schema::GeometryType::NAME
+            | geoarrow_schema::RectType::NAME
+            | geoarrow_schema::WktType::NAME
+            | geoarrow_schema::WkbType::NAME,
+        ) => Ok(Type::TEXT),
         Some(Json::NAME) => Ok(Type::JSON),
         Some(Uuid::NAME) => Ok(Type::UUID),
 
@@ -384,7 +377,6 @@ pub fn arrow_schema_to_pg_fields(
     format: &Format,
     data_format_options: Option<Arc<FormatOptions>>,
 ) -> PgWireResult<Vec<FieldInfo>> {
-    let _ = data_format_options;
     schema
         .fields()
         .iter()
