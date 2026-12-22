@@ -31,6 +31,16 @@ pub(crate) fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
     }
 }
 
+/// The type of the values of a dictionary or run-end encoded type, or the type
+/// itself if it is not encoded.
+pub(crate) fn logical_type(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, value_type) => logical_type(value_type),
+        DataType::RunEndEncoded(_, value_field) => logical_type(value_field.data_type()),
+        _ => data_type,
+    }
+}
+
 pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
     if let Some(field) = list_element_field(arrow_type) {
         return list_pg_type(field);
@@ -58,9 +68,14 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
         | DataType::BinaryView => Type::BYTEA,
         DataType::Float16 | DataType::Float32 => Type::FLOAT4,
         DataType::Float64 => Type::FLOAT8,
-        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => Type::NUMERIC,
+        DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => Type::NUMERIC,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Type::TEXT,
-        DataType::Dictionary(_, value_type) => into_pg_type(value_type.as_ref())?,
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => {
+            into_pg_type(logical_type(arrow_type))?
+        }
         DataType::Struct(fields) => {
             let name = format!(
                 "({})",

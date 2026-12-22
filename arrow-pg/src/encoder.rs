@@ -22,6 +22,7 @@ use timezone::Tz;
 
 #[cfg(feature = "pgvector")]
 use crate::datatypes::PgVectorKind;
+use crate::datatypes::logical_type;
 use crate::error::ToSqlError;
 #[cfg(feature = "postgis")]
 use crate::geo_encoder::encode_geo;
@@ -223,20 +224,12 @@ fn encode_pg_vector<T: Encoder>(
 
     // The row is a range of the flattened values, read in place: slicing the
     // list into a per-row array would allocate for every cell.
-    let (values, range) = match arr.data_type() {
-        DataType::FixedSizeList(_, _) => {
-            let list = arr.as_fixed_size_list();
-            let start = list.value_offset_at(idx);
-            (list.values(), start..start + list.value_length() as usize)
-        }
-        DataType::List(_) => {
-            let list = arr.as_list::<i32>();
-            let offsets = list.value_offsets();
-            (
-                list.values(),
-                offsets[idx] as usize..offsets[idx + 1] as usize,
-            )
-        }
+    let list: &dyn ListLikeArray = match arr.data_type() {
+        DataType::FixedSizeList(_, _) => arr.as_fixed_size_list(),
+        DataType::List(_) => arr.as_list::<i32>(),
+        DataType::LargeList(_) => arr.as_list::<i64>(),
+        DataType::ListView(_) => arr.as_list_view::<i32>(),
+        DataType::LargeListView(_) => arr.as_list_view::<i64>(),
         other => {
             return Err(PgWireError::ApiError(ToSqlError::from(format!(
                 "{} column has unsupported arrow type {other}",
@@ -244,6 +237,7 @@ fn encode_pg_vector<T: Encoder>(
             ))));
         }
     };
+    let (values, range) = (list.values(), list.element_range(idx));
     let elements = match values.data_type() {
         DataType::Float32 => {
             PgVectorElements::Float32(&values.as_primitive::<Float32Type>().values()[range])
@@ -408,18 +402,21 @@ fn encode_values(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()> {
         DataType::Float16 => sink.encode(arr.as_primitive::<Float16Type>(), |v| ok(v.to_f32())),
         DataType::Float32 => sink.encode(arr.as_primitive::<Float32Type>(), ok),
         DataType::Float64 => sink.encode(arr.as_primitive::<Float64Type>(), ok),
+        DataType::Decimal32(_, s) => sink.encode(arr.as_primitive::<Decimal32Type>(), |v| {
+            decimal_from_i128(v.into(), *s).map(Some)
+        }),
+        DataType::Decimal64(_, s) => sink.encode(arr.as_primitive::<Decimal64Type>(), |v| {
+            decimal_from_i128(v.into(), *s).map(Some)
+        }),
         DataType::Decimal128(_, s) => sink.encode(arr.as_primitive::<Decimal128Type>(), |v| {
             decimal_from_i128(v, *s).map(Some)
         }),
         DataType::Decimal256(_, s) => sink.encode(arr.as_primitive::<Decimal256Type>(), |v| {
             decimal_from_i256(v, *s).map(Some)
         }),
-        DataType::Utf8 if *sink.value_type() == Type::CHAR => {
-            sink.encode(arr.as_string::<i32>(), |v| ok(PgChar(v)))
-        }
-        DataType::Utf8 => sink.encode(arr.as_string::<i32>(), ok),
-        DataType::LargeUtf8 => sink.encode(arr.as_string::<i64>(), ok),
-        DataType::Utf8View => sink.encode(arr.as_string_view(), ok),
+        DataType::Utf8 => encode_strings(sink, arr.as_string::<i32>()),
+        DataType::LargeUtf8 => encode_strings(sink, arr.as_string::<i64>()),
+        DataType::Utf8View => encode_strings(sink, arr.as_string_view()),
         DataType::Binary => sink.encode(arr.as_binary::<i32>(), ok),
         DataType::LargeBinary => sink.encode(arr.as_binary::<i64>(), ok),
         DataType::BinaryView => sink.encode(arr.as_binary_view(), ok),
@@ -488,6 +485,18 @@ fn encode_values(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()> {
     }
 }
 
+/// Encodes the strings of `array`, as `"char"` values if the sink expects them.
+fn encode_strings<'a>(
+    sink: impl ValueSink,
+    array: impl ArrayAccessor<Item = &'a str>,
+) -> PgWireResult<()> {
+    if *sink.value_type() == Type::CHAR {
+        sink.encode(array, |v| ok(PgChar(v)))
+    } else {
+        sink.encode(array, ok)
+    }
+}
+
 /// Encodes the dates of `arr`.
 fn encode_dates<T: ArrowPrimitiveType>(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()>
 where
@@ -539,8 +548,9 @@ pub fn encode_list<T: Encoder>(
 ) -> PgWireResult<()> {
     match arr.data_type() {
         DataType::Struct(arrow_fields) => encode_structs(encoder, &arr, arrow_fields, pg_field),
-        DataType::Dictionary(_, value_type) => {
-            let values = cast(&arr, value_type).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => {
+            let values = cast(&arr, logical_type(arr.data_type()))
+                .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
             encode_list(encoder, values, pg_field)
         }
         _ => encode_values(ArrayElements { encoder, pg_field }, arr.as_ref()),
@@ -555,6 +565,46 @@ pub fn encode_value<T: Encoder>(
     pg_field: &FieldInfo,
 ) -> PgWireResult<()> {
     let arrow_type = arrow_field.data_type();
+
+    // Encoded arrays are resolved to the row of their values first, so that
+    // the values get the same handling as plain arrays, including the
+    // extension types named by the field metadata, which is kept.
+    match arrow_type {
+        DataType::Dictionary(_, value_type) => {
+            let values_field = arrow_field
+                .clone()
+                .with_data_type(value_type.as_ref().clone());
+            return downcast_dictionary_array!(
+                arr => {
+                    let Some(key) = arr.key(idx) else {
+                        return encoder.encode_field(&None::<i8>, pg_field);
+                    };
+                    encode_value(encoder, arr.values(), key, &values_field, pg_field)
+                }
+                key_type => Err(PgWireError::ApiError(ToSqlError::from(format!(
+                    "Unsupported dictionary key type {key_type}"
+                )))),
+            );
+        }
+        DataType::RunEndEncoded(_, value_field) => {
+            let values_field = arrow_field
+                .clone()
+                .with_data_type(value_field.data_type().clone());
+            return downcast_run_array!(
+                arr => encode_value(
+                    encoder,
+                    arr.values(),
+                    arr.get_physical_index(idx),
+                    &values_field,
+                    pg_field
+                ),
+                run_end_type => Err(PgWireError::ApiError(ToSqlError::from(format!(
+                    "Unsupported run end type {run_end_type}"
+                )))),
+            );
+        }
+        _ => {}
+    }
 
     #[cfg(feature = "postgis")]
     if let Some(geoarrow_type) = geoarrow_schema::GeoArrowType::from_extension_field(arrow_field)
@@ -610,18 +660,6 @@ pub fn encode_value<T: Encoder>(
         // Avoids building a null array per row in `encode_values`.
         DataType::Null => encoder.encode_field(&None::<&str>, pg_field),
         DataType::Struct(arrow_fields) => encode_struct(encoder, arr, idx, arrow_fields, pg_field),
-        DataType::Dictionary(_, value_type) => downcast_dictionary_array!(
-            arr => {
-                let Some(key) = arr.key(idx) else {
-                    return encoder.encode_field(&None::<i8>, pg_field);
-                };
-                let inner_arrow_field = Field::new(pg_field.name(), value_type.as_ref().clone(), true);
-                encode_value(encoder, arr.values(), key, &inner_arrow_field, pg_field)
-            }
-            key_type => Err(PgWireError::ApiError(ToSqlError::from(format!(
-                "Unsupported dictionary key type {key_type}"
-            )))),
-        ),
         _ => encode_values(
             SingleValue {
                 encoder,
@@ -636,7 +674,7 @@ pub fn encode_value<T: Encoder>(
 #[cfg(test)]
 mod tests {
     use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-    use arrow_schema::extension::{Json, Uuid};
+    use arrow_schema::extension::{ExtensionType, Json, Uuid};
     use chrono::{DateTime, FixedOffset, NaiveDateTime, NaiveTime};
     use pgwire::api::results::FieldFormat;
     use postgres_types::{FromSql, Type};
@@ -1053,6 +1091,144 @@ mod tests {
         assert_eq!(pg_type, Type::TEXT_ARRAY);
         assert_eq!(bytes, b"{b,c}");
     }
+    /// Wraps `values` into a dictionary array whose keys are the indices of
+    /// the values.
+    fn dictionary(values: ArrayRef) -> ArrayRef {
+        let keys = Int32Array::from_iter_values(0..values.len() as i32);
+        Arc::new(DictionaryArray::new(keys, values))
+    }
+
+    /// Wraps `values` into a run-end encoded array whose runs all have length
+    /// `run_length`.
+    fn run_end_encoded(values: ArrayRef, run_length: i32) -> ArrayRef {
+        let run_ends =
+            Int32Array::from_iter_values((1..=values.len() as i32).map(|i| run_length * i));
+        Arc::new(RunArray::try_new(&run_ends, &values).unwrap())
+    }
+
+    #[test]
+    fn encodes_all_string_and_binary_flavors() {
+        let strings: [ArrayRef; 3] = [
+            Arc::new(StringArray::from(vec![Some("a,b"), None])),
+            Arc::new(LargeStringArray::from(vec![Some("a,b"), None])),
+            Arc::new(StringViewArray::from(vec![Some("a,b"), None])),
+        ];
+        for column in strings {
+            for column in [
+                column.clone(),
+                dictionary(column.clone()),
+                run_end_encoded(column, 1),
+            ] {
+                assert_eq!(
+                    round_trip::<Option<String>>(&column),
+                    (Type::TEXT, Some("a,b".to_string()))
+                );
+                assert_eq!(
+                    encode_as(&column, 0, Type::CHAR, FieldFormat::Binary).unwrap(),
+                    [b'a']
+                );
+                assert_eq!(encode_text(&list_column(column, |f| f)), r#"{"a,b",NULL}"#);
+            }
+        }
+
+        let binaries: [ArrayRef; 4] = [
+            Arc::new(BinaryArray::from(vec![Some(b"ab".as_slice()), None])),
+            Arc::new(LargeBinaryArray::from(vec![Some(b"ab".as_slice()), None])),
+            Arc::new(BinaryViewArray::from(vec![Some(b"ab".as_slice()), None])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    [Some(*b"ab"), None].into_iter(),
+                    2,
+                )
+                .unwrap(),
+            ),
+        ];
+        for column in binaries {
+            for column in [
+                column.clone(),
+                dictionary(column.clone()),
+                run_end_encoded(column, 1),
+            ] {
+                assert_eq!(
+                    round_trip::<Option<Vec<u8>>>(&column),
+                    (Type::BYTEA, Some(b"ab".to_vec()))
+                );
+                assert_eq!(
+                    round_trip::<Vec<Option<Vec<u8>>>>(&list_column(column, |f| f)),
+                    (Type::BYTEA_ARRAY, vec![Some(b"ab".to_vec()), None])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encodes_sliced_run_end_encoded_values() {
+        let column = run_end_encoded(Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])), 2);
+        // Logical rows: 1, 1, NULL, NULL, 3, 3.
+        let column = column.slice(1, 4);
+        let encode = |idx| encode_as(&column, idx, Type::INT4, FieldFormat::Text).unwrap();
+        assert_eq!(encode(0), b"1");
+        assert_eq!(encode(1), b"");
+        assert_eq!(encode(3), b"3");
+        assert_eq!(
+            encode_text(&list_column(column.clone(), |f| f)),
+            "{1,NULL,NULL,3}"
+        );
+    }
+
+    #[test]
+    fn encodes_dictionary_with_extension_type() {
+        let uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+        let values: ArrayRef =
+            Arc::new(FixedSizeBinaryArray::try_from_iter([uuid.as_bytes()].into_iter()).unwrap());
+        let column = dictionary(values);
+        let field = Arc::new(
+            Field::new("x", column.data_type().clone(), true).with_metadata([(
+                arrow_schema::extension::EXTENSION_TYPE_NAME_KEY.to_string(),
+                Uuid::NAME.to_string(),
+            )]),
+        );
+        let pg_type = field_into_pg_type(&field).unwrap();
+        assert_eq!(pg_type, Type::UUID);
+        let pg_field = FieldInfo::new("x".to_string(), None, None, pg_type, FieldFormat::Text);
+        let mut encoder = DataRowEncoder::new(Arc::new(vec![pg_field.clone()]));
+        encode_value(&mut encoder, &column, 0, &field, &pg_field).unwrap();
+        assert_eq!(encoder.take_row().data[4..], *uuid.to_string().as_bytes());
+    }
+
+    #[test]
+    fn encodes_all_decimal_flavors() {
+        let decimals: [ArrayRef; 4] = [
+            Arc::new(
+                Decimal32Array::from(vec![-12_345])
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal64Array::from(vec![-12_345])
+                    .with_precision_and_scale(18, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![-12_345])
+                    .with_precision_and_scale(38, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal256Array::from(vec![i256::from_i128(-12_345)])
+                    .with_precision_and_scale(40, 2)
+                    .unwrap(),
+            ),
+        ];
+        for column in decimals {
+            assert_eq!(
+                round_trip::<Decimal>(&column),
+                (Type::NUMERIC, Decimal::new(-12_345, 2))
+            );
+            assert_eq!(encode_text(&list_column(column, |f| f)), "{-123.45}");
+        }
+    }
+
     #[cfg(feature = "pgvector")]
     mod vector {
         use std::collections::HashMap;
@@ -1279,6 +1455,44 @@ mod tests {
             )
             .unwrap();
             assert_eq!(encoder.encoded, "[1,0.099975586,-2]");
+        }
+
+        #[test]
+        fn encodes_vector_from_all_list_flavors() {
+            let values: ArrayRef = Arc::new(Float32Array::from(vec![0.0, 1.0, 2.0, 3.0]));
+            let element = Arc::new(Field::new_list_field(DataType::Float32, true));
+            let list: ArrayRef = Arc::new(ListArray::new(
+                element.clone(),
+                OffsetBuffer::new(vec![0, 1, 4].into()),
+                values.clone(),
+                None,
+            ));
+            let list_view: ArrayRef = Arc::new(ListViewArray::new(
+                element.clone(),
+                ScalarBuffer::from(vec![3, 1]),
+                ScalarBuffer::from(vec![1, 3]),
+                values,
+                None,
+            ));
+            let columns = [
+                cast(&list, &DataType::LargeList(element.clone())).unwrap(),
+                cast(&list_view, &DataType::LargeListView(element)).unwrap(),
+                list,
+                list_view,
+            ];
+            let pg_field = FieldInfo::new(
+                "embedding".to_string(),
+                None,
+                None,
+                PgVectorKind::Vector.pg_type(),
+                FieldFormat::Text,
+            );
+            for column in columns {
+                let arrow_field = Field::new("embedding", column.data_type().clone(), true);
+                let mut encoder = TextCapture::default();
+                encode_value(&mut encoder, &column, 1, &arrow_field, &pg_field).unwrap();
+                assert_eq!(encoder.encoded, "[1,2,3]");
+            }
         }
 
         #[test]

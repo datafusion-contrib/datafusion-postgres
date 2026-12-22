@@ -5,8 +5,11 @@ use arrow_schema::IntervalUnit;
 use arrow_schema::extension::{ExtensionType, Json, Uuid};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use datafusion::arrow::array::{ListArray, new_empty_array};
-use datafusion::arrow::compute::rescale_decimal;
-use datafusion::arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, TimeUnit};
+use datafusion::arrow::compute::{DecimalCast, rescale_decimal};
+use datafusion::arrow::datatypes::{
+    ArrowNativeTypeOp, DataType, Date32Type, Decimal32Type, Decimal64Type, Decimal128Type,
+    Decimal256Type, DecimalType, Field, TimeUnit,
+};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::temporal_conversions::{
     time_to_time32ms, time_to_time32s, time_to_time64ns, time_to_time64us,
@@ -17,7 +20,6 @@ use datafusion::common::utils::SingleRowListArrayBuilder;
 use datafusion::prelude::*;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, stream};
-#[cfg(feature = "pgvector")]
 use half::f16;
 use pg_interval::Interval;
 use pgwire::api::Type;
@@ -34,7 +36,9 @@ use rust_decimal::prelude::ToPrimitive;
 #[cfg(feature = "pgvector")]
 use super::PgVectorKind;
 
-use super::{arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type, list_element_field};
+use super::{
+    arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type, list_element_field, logical_type,
+};
 
 pub async fn encode_dataframe(
     df: DataFrame,
@@ -106,6 +110,7 @@ fn coerce_int_value(value: Option<i64>, target: &DataType) -> PgWireResult<Scala
         DataType::UInt16 => Ok(ScalarValue::UInt16(checked_int_cast_opt(value, target)?)),
         DataType::UInt32 => Ok(ScalarValue::UInt32(checked_int_cast_opt(value, target)?)),
         DataType::UInt64 => Ok(ScalarValue::UInt64(checked_int_cast_opt(value, target)?)),
+        DataType::Float16 => coerce_float_value(value.map(|n| n as f64), target),
         DataType::Float32 => Ok(ScalarValue::Float32(value.map(|n| n as f32))),
         DataType::Float64 => Ok(ScalarValue::Float64(value.map(|n| n as f64))),
         DataType::Timestamp(TimeUnit::Second, _) => Ok(ScalarValue::TimestampSecond(value, None)),
@@ -163,6 +168,7 @@ fn coerce_float_value(value: Option<f64>, target: &DataType) -> PgWireResult<Sca
         DataType::UInt16 => Ok(ScalarValue::UInt16(checked_float_cast_opt(value, target)?)),
         DataType::UInt32 => Ok(ScalarValue::UInt32(checked_float_cast_opt(value, target)?)),
         DataType::UInt64 => Ok(ScalarValue::UInt64(checked_float_cast_opt(value, target)?)),
+        DataType::Float16 => Ok(ScalarValue::Float16(value.map(f16::from_f64))),
         DataType::Float32 => Ok(ScalarValue::Float32(value.map(|n| n as f32))),
         DataType::Float64 => Ok(ScalarValue::Float64(value)),
         _ => Err(invalid_parameter_error(format!(
@@ -279,27 +285,50 @@ fn coerce_interval_value(value: Option<Interval>, target: &DataType) -> PgWireRe
     }
 }
 
+/// Converts `value` to the mantissa of a decimal of type `D` with the precision
+/// `p` and the scale `s`.
+fn rescale_numeric<D: DecimalType>(
+    value: Option<Decimal>,
+    p: u8,
+    s: i8,
+    target: &DataType,
+) -> PgWireResult<Option<D::Native>>
+where
+    D::Native: DecimalCast + ArrowNativeTypeOp,
+{
+    value
+        .map(|n| {
+            // A `Decimal` mantissa has at most 29 digits and a scale of at most
+            // 28, so it is a valid `Decimal128(38, scale)`.
+            rescale_decimal::<Decimal128Type, D>(n.mantissa(), 38, n.scale() as i8, p, s)
+                .ok_or_else(|| {
+                    invalid_parameter_error(format!(
+                        "NUMERIC value {n} is out of range for {target:?}"
+                    ))
+                })
+        })
+        .transpose()
+}
+
 fn coerce_numeric_value(value: Option<Decimal>, target: &DataType) -> PgWireResult<ScalarValue> {
     Ok(match target {
+        DataType::Decimal32(p, s) => ScalarValue::Decimal32(
+            rescale_numeric::<Decimal32Type>(value, *p, *s, target)?,
+            *p,
+            *s,
+        ),
+        DataType::Decimal64(p, s) => ScalarValue::Decimal64(
+            rescale_numeric::<Decimal64Type>(value, *p, *s, target)?,
+            *p,
+            *s,
+        ),
         DataType::Decimal128(p, s) => ScalarValue::Decimal128(
-            value
-                .map(|n| {
-                    // A `Decimal` mantissa has at most 29 digits and a scale of
-                    // at most 28, so it is a valid `Decimal128(38, scale)`.
-                    rescale_decimal::<Decimal128Type, Decimal128Type>(
-                        n.mantissa(),
-                        38,
-                        n.scale() as i8,
-                        *p,
-                        *s,
-                    )
-                    .ok_or_else(|| {
-                        invalid_parameter_error(format!(
-                            "NUMERIC value {n} is out of range for {target:?}"
-                        ))
-                    })
-                })
-                .transpose()?,
+            rescale_numeric::<Decimal128Type>(value, *p, *s, target)?,
+            *p,
+            *s,
+        ),
+        DataType::Decimal256(p, s) => ScalarValue::Decimal256(
+            rescale_numeric::<Decimal256Type>(value, *p, *s, target)?,
             *p,
             *s,
         ),
@@ -362,6 +391,42 @@ fn coerce_text_value(value: Option<String>, target: &DataType) -> ScalarValue {
         DataType::LargeUtf8 => ScalarValue::LargeUtf8(value),
         DataType::Utf8View => ScalarValue::Utf8View(value),
         _ => ScalarValue::Utf8(value),
+    }
+}
+
+fn coerce_binary_value(value: Option<Vec<u8>>, target: &DataType) -> ScalarValue {
+    match target {
+        DataType::LargeBinary => ScalarValue::LargeBinary(value),
+        DataType::BinaryView => ScalarValue::BinaryView(value),
+        DataType::FixedSizeBinary(n) if value.as_ref().is_none_or(|v| v.len() == *n as usize) => {
+            ScalarValue::FixedSizeBinary(*n, value)
+        }
+        _ => ScalarValue::Binary(value),
+    }
+}
+
+/// Wraps `value`, coerced towards [`logical_type`]`(target)`, into the
+/// dictionary or run-end encoding of `target`. A value that could not be
+/// coerced to the type of the encoded values is left as is.
+fn encode_scalar(value: ScalarValue, target: &DataType) -> ScalarValue {
+    let (values_type, wrap): (_, Box<dyn FnOnce(ScalarValue) -> ScalarValue>) = match target {
+        DataType::Dictionary(key_type, value_type) => (
+            value_type.as_ref(),
+            Box::new(|v| ScalarValue::Dictionary(key_type.clone(), Box::new(v))),
+        ),
+        DataType::RunEndEncoded(run_ends_field, value_field) => (
+            value_field.data_type(),
+            Box::new(|v| {
+                ScalarValue::RunEndEncoded(run_ends_field.clone(), value_field.clone(), Box::new(v))
+            }),
+        ),
+        _ => return value,
+    };
+    let value = encode_scalar(value, values_type);
+    if value.data_type() == *values_type {
+        wrap(value)
+    } else {
+        value
     }
 }
 
@@ -495,7 +560,7 @@ impl<'p, S: Clone> ParamDecoder<'p, S> {
             default_target = default(&values);
             &default_target
         };
-        let convert = |v| convert(v, target);
+        let convert = |v| Ok(encode_scalar(convert(v, logical_type(target))?, target));
         let value = match values {
             Decoded::Array(values) => return Ok(list_param_value(values, convert, tag)?.into()),
             Decoded::Single(value) => convert(value)?,
@@ -902,7 +967,7 @@ where
             )?,
             Type::BYTEA => param.convert::<Vec<u8>>(
                 |_| DataType::Binary,
-                |v, _| Ok(ScalarValue::Binary(v)),
+                |v, t| Ok(coerce_binary_value(v, t)),
                 no_extension,
             )?,
             Type::TIMESTAMP => param.convert::<NaiveDateTime>(
@@ -949,7 +1014,7 @@ where
             // IP and MAC addresses are stored as strings for now.
             Type::INET | Type::MACADDR => param.convert::<String>(
                 |_| DataType::Utf8,
-                |v, _| Ok(ScalarValue::Utf8(v)),
+                |v, t| Ok(coerce_text_value(v, t)),
                 no_extension,
             )?,
             // TODO: add more advanced types (composite types, ranges, etc.)
@@ -987,7 +1052,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::Array;
-    use arrow::datatypes::{DataType, Field};
+    use arrow::datatypes::{DataType, Field, i256};
     use arrow_schema::extension::{ExtensionType, Json, Uuid};
     use bytes::{Bytes, BytesMut};
     use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone};
@@ -1086,6 +1151,70 @@ mod tests {
         assert_eq!(
             get_result(&portal, None),
             ScalarValue::Binary(Some(vec![1, 2, 3]))
+        );
+    }
+
+    #[test]
+    fn test_bytea_coerce_to_binary_flavors() {
+        let portal = make_portal(&vec![1u8, 2], Type::BYTEA);
+        assert_eq!(
+            get_result(&portal, Some(&DataType::LargeBinary)),
+            ScalarValue::LargeBinary(Some(vec![1, 2]))
+        );
+        assert_eq!(
+            get_result(&portal, Some(&DataType::BinaryView)),
+            ScalarValue::BinaryView(Some(vec![1, 2]))
+        );
+        assert_eq!(
+            get_result(&portal, Some(&DataType::FixedSizeBinary(2))),
+            ScalarValue::FixedSizeBinary(2, Some(vec![1, 2]))
+        );
+        assert_eq!(
+            get_result(&portal, Some(&DataType::FixedSizeBinary(3))),
+            ScalarValue::Binary(Some(vec![1, 2]))
+        );
+    }
+
+    #[test]
+    fn test_text_coerce_to_encoded_types() {
+        let portal = make_portal(&"hello".to_string(), Type::TEXT);
+        let hello = || Box::new(ScalarValue::Utf8View(Some("hello".to_string())));
+        let dictionary =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View));
+        assert_eq!(
+            get_result(&portal, Some(&dictionary)),
+            ScalarValue::Dictionary(Box::new(DataType::Int32), hello())
+        );
+        let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+        let values = Arc::new(Field::new("values", DataType::Utf8View, true));
+        assert_eq!(
+            get_result(
+                &portal,
+                Some(&DataType::RunEndEncoded(run_ends.clone(), values.clone()))
+            ),
+            ScalarValue::RunEndEncoded(run_ends, values, hello())
+        );
+        // A value that can't have the type of the dictionary values is kept as is.
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64));
+        assert_eq!(
+            get_result(&portal, Some(&dictionary)),
+            ScalarValue::Utf8(Some("hello".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_text_array_coerce_to_dictionary() {
+        let portal = make_portal(&vec![Some("a"), None], Type::TEXT_ARRAY);
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let value = |v: Option<&str>| {
+            ScalarValue::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(ScalarValue::Utf8(v.map(str::to_string))),
+            )
+        };
+        assert_eq!(
+            get_list_result(&portal, &dictionary),
+            list(&[value(Some("a")), value(None)], &dictionary)
         );
     }
 
@@ -1262,6 +1391,20 @@ mod tests {
     }
 
     #[test]
+    fn test_float_and_int_coerce_to_float16() {
+        let portal = make_portal(&1.5f64, Type::FLOAT8);
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Float16)),
+            ScalarValue::Float16(Some(half::f16::from_f32(1.5)))
+        );
+        let portal = make_portal(&2i32, Type::INT4);
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Float16)),
+            ScalarValue::Float16(Some(half::f16::from_f32(2.0)))
+        );
+    }
+
+    #[test]
     fn test_float8_coerce_to_int64() {
         let portal = make_portal(&42.0f64, Type::FLOAT8);
         assert_eq!(
@@ -1310,6 +1453,25 @@ mod tests {
             get_result(&portal, Some(&DataType::Decimal128(10, 3))),
             ScalarValue::Decimal128(Some(12300), 10, 3)
         );
+    }
+
+    #[test]
+    fn test_numeric_coerce_to_decimal_flavors() {
+        let portal = make_portal(&Decimal::new(-12_345, 2), Type::NUMERIC);
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Decimal32(9, 3))),
+            ScalarValue::Decimal32(Some(-123_450), 9, 3)
+        );
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Decimal64(18, 1))),
+            ScalarValue::Decimal64(Some(-1_235), 18, 1)
+        );
+        assert_eq!(
+            get_result(&portal, Some(&DataType::Decimal256(76, 2))),
+            ScalarValue::Decimal256(Some(i256::from_i128(-12_345)), 76, 2)
+        );
+        let inferred = DataType::Decimal32(4, 2);
+        assert!(deserialize_parameters(&portal, &[Some(&inferred)]).is_err());
     }
 
     #[test]
