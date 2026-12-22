@@ -4,31 +4,28 @@
 //!
 //! Run with: `cargo run -p datafusion-pg-functions --example enumerate_udfs`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use datafusion::prelude::SessionContext;
+
+fn names<V>(functions: &HashMap<String, V>) -> BTreeSet<String> {
+    functions.keys().map(|n| n.to_lowercase()).collect()
+}
 
 fn main() {
     let ctx = SessionContext::new();
     let state = ctx.state();
 
-    let mut scalars = BTreeSet::new();
-    let mut aggregates = BTreeSet::new();
-    let mut windows = BTreeSet::new();
-    let mut table_functions = BTreeSet::new();
-
-    for name in state.scalar_functions().keys() {
-        scalars.insert(name.to_lowercase());
-    }
-    for name in state.aggregate_functions().keys() {
-        aggregates.insert(name.to_lowercase());
-    }
-    for name in state.window_functions().keys() {
-        windows.insert(name.to_lowercase());
-    }
-    for name in state.table_functions().keys() {
-        table_functions.insert(name.to_lowercase());
-    }
+    let scalars = names(state.scalar_functions());
+    let aggregates = names(state.aggregate_functions());
+    let windows = names(state.window_functions());
+    let table_functions = names(state.table_functions());
+    let kinds = [
+        ("scalar UDFs", &scalars),
+        ("aggregate UDFs", &aggregates),
+        ("window UDFs", &windows),
+        ("table functions", &table_functions),
+    ];
 
     eprintln!(
         "scalar={}, aggregate={}, window={}, table_function={} (total distinct = {})",
@@ -36,30 +33,18 @@ fn main() {
         aggregates.len(),
         windows.len(),
         table_functions.len(),
-        scalars
+        kinds
             .iter()
-            .chain(aggregates.iter())
-            .chain(windows.iter())
-            .chain(table_functions.iter())
+            .flat_map(|(_, set)| set.iter())
             .collect::<BTreeSet<_>>()
             .len(),
     );
 
-    println!("# scalar UDFs");
-    for n in &scalars {
-        println!("{n}");
-    }
-    println!("# aggregate UDFs");
-    for n in &aggregates {
-        println!("{n}");
-    }
-    println!("# window UDFs");
-    for n in &windows {
-        println!("{n}");
-    }
-    println!("# table functions");
-    for n in &table_functions {
-        println!("{n}");
+    for (kind, set) in kinds {
+        println!("# {kind}");
+        for n in set {
+            println!("{n}");
+        }
     }
 
     // Names registered under multiple kinds (e.g. first_value is both agg and window).

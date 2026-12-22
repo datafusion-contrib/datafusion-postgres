@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Builder};
 use datafusion::arrow::datatypes::{DataType, Int32Type, Int64Type};
-use datafusion::common::DataFusionError;
+use datafusion::common::{DataFusionError, internal_err};
 use datafusion::logical_expr::{
     ArrayFunctionArgument, ArrayFunctionSignature, ColumnarValue, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TypeSignature, Volatility,
@@ -66,9 +66,7 @@ fn extract_dims(arg: &ArrayRef) -> Result<Vec<Option<i64>>, DataFusionError> {
             .collect(),
         DataType::Int64 => arg.as_primitive::<Int64Type>().iter().collect(),
         other => {
-            return Err(DataFusionError::Internal(format!(
-                "array dimension must be an integer, got {other}"
-            )));
+            return internal_err!("array dimension must be an integer, got {other}");
         }
     };
     Ok(dims)
@@ -84,10 +82,10 @@ fn array_bounds_impl(
 ) -> Result<ColumnarValue, DataFusionError> {
     let args = ColumnarValue::values_to_arrays(args)?;
     if args.len() != 2 {
-        return Err(DataFusionError::Internal(format!(
+        return internal_err!(
             "array_upper/array_lower expect exactly 2 arguments, got {}",
             args.len()
-        )));
+        );
     }
     let list_arr = &args[0];
     let dims = extract_dims(&args[1])?;
@@ -127,9 +125,7 @@ fn array_bounds_impl(
             }
         }
         other => {
-            return Err(DataFusionError::Internal(format!(
-                "array_upper/array_lower expect a list argument, got {other}"
-            )));
+            return internal_err!("array_upper/array_lower expect a list argument, got {other}");
         }
     }
 

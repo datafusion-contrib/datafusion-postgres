@@ -30,10 +30,17 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use std::fmt::Write;
+use std::iter::Peekable;
+use std::str::Chars;
+
+use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err, plan_err};
+use datafusion::functions::utils::make_scalar_function;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
+
+use super::quote::pg_quote_literal;
 
 /// Render `s` as an SQL identifier, double-quoting when it is not already a
 /// bare identifier (lowercase ASCII letters/digits/underscore, not starting
@@ -51,34 +58,24 @@ fn pg_quote_ident(s: &str) -> String {
     }
 }
 
-/// Render `s` as a single-quoted SQL literal, doubling single quotes.
-/// (Backslashes are left as-is — standard_conforming_strings = on.)
-fn pg_quote_literal_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("''");
-        } else {
-            out.push(ch);
-        }
+/// Consume a run of ASCII digits from `chars`, returning them (possibly empty).
+fn take_digits(chars: &mut Peekable<Chars<'_>>) -> String {
+    let mut digits = String::new();
+    while let Some(c) = chars.next_if(char::is_ascii_digit) {
+        digits.push(c);
     }
-    out.push('\'');
-    out
+    digits
 }
 
 fn format_spec(spec: char, val: Option<&str>) -> Result<String> {
     match spec {
         's' => Ok(val.unwrap_or("").to_string()),
         'I' => Ok(pg_quote_ident(val.unwrap_or(""))),
-        'L' => match val {
-            Some(s) => Ok(pg_quote_literal_value(s)),
-            None => Ok("NULL".to_string()),
-        },
-        other => Err(DataFusionError::Execution(format!(
+        'L' => Ok(val.map_or_else(|| "NULL".to_string(), pg_quote_literal)),
+        other => exec_err!(
             "format: unrecognized format specifier '%{other}' \
              (Postgres allows only %s, %I, %L)"
-        ))),
+        ),
     }
 }
 
@@ -87,14 +84,12 @@ fn pg_format(fmt: &str, args: &[Option<&str>]) -> Result<String> {
     let mut chars = fmt.chars().peekable();
     let mut auto_idx: usize = 0;
 
-    // Consume the next automatic argument (for values and `*` widths).
-    macro_rules! next_auto {
-        () => {{
-            let i = auto_idx;
-            auto_idx += 1;
-            args.get(i).copied()
-        }};
-    }
+    // Index of the next automatic argument (for values and `*` widths).
+    let mut next_auto = || {
+        let i = auto_idx;
+        auto_idx += 1;
+        i
+    };
 
     while let Some(ch) = chars.next() {
         if ch != '%' {
@@ -111,26 +106,14 @@ fn pg_format(fmt: &str, args: &[Option<&str>]) -> Result<String> {
         // Optional positional index: digits followed by '$'. Digits not
         // followed by '$' are a width specifier.
         let mut pos_idx: Option<usize> = None;
-        let mut digit_buf = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_digit() {
-                digit_buf.push(c);
-                chars.next();
-            } else {
-                break;
-            }
-        }
+        let mut digit_buf = take_digits(&mut chars);
         if !digit_buf.is_empty() && chars.peek() == Some(&'$') {
             chars.next();
             let n: usize = digit_buf.parse().map_err(|_| {
-                DataFusionError::Execution(format!(
-                    "format: invalid positional index '{digit_buf}'"
-                ))
+                exec_datafusion_err!("format: invalid positional index '{digit_buf}'")
             })?;
             if n == 0 {
-                return Err(DataFusionError::Execution(
-                    "format: positional index must be >= 1".into(),
-                ));
+                return exec_err!("format: positional index must be >= 1");
             }
             pos_idx = Some(n - 1);
             digit_buf.clear();
@@ -148,72 +131,45 @@ fn pg_format(fmt: &str, args: &[Option<&str>]) -> Result<String> {
         if !digit_buf.is_empty() {
             width = Some(digit_buf.parse().unwrap_or(0));
         } else {
-            let mut w = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_ascii_digit() {
-                    w.push(c);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
+            let w = take_digits(&mut chars);
             if !w.is_empty() {
                 width = Some(w.parse().unwrap_or(0));
             } else if chars.peek() == Some(&'*') {
                 chars.next();
-                let warg = next_auto!().ok_or_else(|| {
-                    DataFusionError::Execution("format: '*' width requires an argument".into())
+                let warg = args.get(next_auto()).copied().ok_or_else(|| {
+                    exec_datafusion_err!("format: '*' width requires an argument")
                 })?;
                 let wv = warg.ok_or_else(|| {
-                    DataFusionError::Execution("format: '*' width argument must not be NULL".into())
+                    exec_datafusion_err!("format: '*' width argument must not be NULL")
                 })?;
                 let wn: i64 = wv.parse().map_err(|_| {
-                    DataFusionError::Execution(format!(
-                        "format: '*' width must be an integer, got {wv:?}"
-                    ))
+                    exec_datafusion_err!("format: '*' width must be an integer, got {wv:?}")
                 })?;
-                if wn < 0 {
-                    left_align = true;
-                    width = Some(wn.unsigned_abs() as usize);
-                } else {
-                    width = Some(wn as usize);
-                }
+                left_align |= wn < 0;
+                width = Some(wn.unsigned_abs() as usize);
             }
         }
 
-        let spec = chars.next().ok_or_else(|| {
-            DataFusionError::Execution("format: incomplete format specifier".into())
-        })?;
-        let arg_i = pos_idx.unwrap_or_else(|| {
-            let i = auto_idx;
-            auto_idx += 1;
-            i
-        });
+        let spec = chars
+            .next()
+            .ok_or_else(|| exec_datafusion_err!("format: incomplete format specifier"))?;
+        let arg_i = pos_idx.unwrap_or_else(&mut next_auto);
         let val = args.get(arg_i).ok_or_else(|| {
-            DataFusionError::Execution(format!(
+            exec_datafusion_err!(
                 "format: too few arguments (need at least {}, got {})",
                 arg_i + 1,
                 args.len()
-            ))
+            )
         })?;
         let formatted = format_spec(spec, *val)?;
-        match width {
-            Some(w) if w > formatted.chars().count() => {
-                let pad = w - formatted.chars().count();
-                if left_align {
-                    out.push_str(&formatted);
-                    for _ in 0..pad {
-                        out.push(' ');
-                    }
-                } else {
-                    for _ in 0..pad {
-                        out.push(' ');
-                    }
-                    out.push_str(&formatted);
-                }
-            }
-            _ => out.push_str(&formatted),
-        }
+        // `{:<w$}` pads by char count, like Postgres. Writing to a `String`
+        // cannot fail.
+        let w = width.unwrap_or(0);
+        let _ = if left_align {
+            write!(out, "{formatted:<w$}")
+        } else {
+            write!(out, "{formatted:>w$}")
+        };
     }
     Ok(out)
 }
@@ -261,49 +217,40 @@ impl ScalarUDFImpl for FormatUDF {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         let Some(fmt_type) = arg_types.first() else {
-            return Err(DataFusionError::Plan(
-                "format: requires at least a format string argument".into(),
-            ));
+            return plan_err!("format: requires at least a format string argument");
         };
         if !matches!(
             fmt_type,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
         ) {
-            return Err(DataFusionError::Plan(format!(
+            return plan_err!(
                 "format: first argument must be a text format string, got {fmt_type}"
-            )));
+            );
         }
         Ok(DataType::Utf8)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let all_scalar = args
-            .args
-            .iter()
-            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let texts = ColumnarValue::values_to_arrays(&args.args)?
-            .iter()
-            .map(to_text_array)
-            .collect::<Result<Vec<_>>>()?;
-        let texts: Vec<&StringArray> = texts.iter().map(|t| t.as_string::<i32>()).collect();
-        let mut row_args = Vec::with_capacity(texts.len() - 1);
-        let result = (0..texts[0].len())
-            .map(|i| {
-                // A NULL format string yields NULL, as in Postgres.
-                if texts[0].is_null(i) {
-                    return Ok(None);
-                }
-                row_args.clear();
-                row_args.extend(texts[1..].iter().map(|t| t.is_valid(i).then(|| t.value(i))));
-                pg_format(texts[0].value(i), &row_args).map(Some)
-            })
-            .collect::<Result<StringArray>>()?;
-        if all_scalar {
-            ScalarValue::try_from_array(&result, 0).map(ColumnarValue::Scalar)
-        } else {
-            Ok(ColumnarValue::Array(Arc::new(result)))
-        }
+        make_scalar_function(format_arrays, vec![])(&args.args)
     }
+}
+
+fn format_arrays(args: &[ArrayRef]) -> Result<ArrayRef> {
+    let texts = args.iter().map(to_text_array).collect::<Result<Vec<_>>>()?;
+    let texts: Vec<&StringArray> = texts.iter().map(|t| t.as_string::<i32>()).collect();
+    let mut row_args = Vec::with_capacity(texts.len() - 1);
+    let result = (0..texts[0].len())
+        .map(|i| {
+            // A NULL format string yields NULL, as in Postgres.
+            if texts[0].is_null(i) {
+                return Ok(None);
+            }
+            row_args.clear();
+            row_args.extend(texts[1..].iter().map(|t| t.is_valid(i).then(|| t.value(i))));
+            pg_format(texts[0].value(i), &row_args).map(Some)
+        })
+        .collect::<Result<StringArray>>()?;
+    Ok(Arc::new(result))
 }
 
 pub fn create_format_udf() -> ScalarUDF {
@@ -352,6 +299,10 @@ mod tests {
         assert_eq!(
             run_str(&ctx, "SELECT format('val %L', 'it''s')").await,
             Some("val 'it''s'".into())
+        );
+        assert_eq!(
+            run_str(&ctx, "SELECT format('val %L', 'a\\b')").await,
+            Some("val E'a\\\\b'".into())
         );
     }
 

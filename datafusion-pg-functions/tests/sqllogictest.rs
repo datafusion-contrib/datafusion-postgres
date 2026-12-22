@@ -12,15 +12,15 @@
 //! Run with:
 //!   cargo test -p datafusion-pg-functions --test sqllogictest
 //!
-//! Or filter to a single category:
-//!   cargo test -p datafusion-pg-functions --test sqllogictest -- math
+//! Or filter to the files whose path contains a substring:
+//!   SLT_FILTER=math cargo test -p datafusion-pg-functions --test sqllogictest
 
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::arrow::util::display::ArrayFormatter;
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::prelude::SessionContext;
 use datafusion_pg_functions::register_all;
@@ -64,9 +64,7 @@ impl AsyncDB for PgFunctionsDb {
 
         let mut rows: Vec<Vec<String>> = Vec::new();
         for batch in batches {
-            for row in row_strings(&batch)? {
-                rows.push(row);
-            }
+            rows.extend(row_strings(&batch)?);
         }
 
         Ok(DBOutput::Rows { types, rows })
@@ -101,40 +99,34 @@ fn arrow_to_slt_type(dt: &DataType) -> DefaultColumnType {
 fn row_strings(batch: &RecordBatch) -> Result<Vec<Vec<String>>> {
     use datafusion::arrow::datatypes::*;
 
+    let options = FormatOptions::default().with_null("NULL");
     let formatters: Vec<ArrayFormatter> = batch
         .columns()
         .iter()
-        .map(|c| ArrayFormatter::try_new(c.as_ref(), &Default::default()))
+        .map(|c| ArrayFormatter::try_new(c.as_ref(), &options))
         .collect::<std::result::Result<_, _>>()?;
 
-    let mut out = Vec::with_capacity(batch.num_rows());
-    for row in 0..batch.num_rows() {
-        let cells: Vec<String> = (0..batch.num_columns())
-            .map(|col| {
-                let arr = batch.column(col);
-                if arr.is_null(row) {
-                    return "NULL".to_string();
-                }
-                let raw = formatters[col].value(row).to_string();
-                // Float debug formatting gives us trailing .0 on integer values,
-                // which matches the .slt expected-value convention.
-                match arr.data_type() {
-                    DataType::Float32 => {
-                        // value() already came from the primitive; re-format from the
-                        // array directly to ensure {:?} semantics.
-                        let v = arr.as_primitive::<Float32Type>().value(row);
-                        format!("{v:?}")
+    let out = (0..batch.num_rows())
+        .map(|row| {
+            (0..batch.num_columns())
+                .map(|col| {
+                    let arr = batch.column(col);
+                    if arr.is_null(row) {
+                        return formatters[col].value(row).to_string();
                     }
-                    DataType::Float64 => {
-                        let v = arr.as_primitive::<Float64Type>().value(row);
-                        format!("{v:?}")
+                    match arr.data_type() {
+                        DataType::Float32 => {
+                            format!("{:?}", arr.as_primitive::<Float32Type>().value(row))
+                        }
+                        DataType::Float64 => {
+                            format!("{:?}", arr.as_primitive::<Float64Type>().value(row))
+                        }
+                        _ => formatters[col].value(row).to_string(),
                     }
-                    _ => raw,
-                }
-            })
-            .collect();
-        out.push(cells);
-    }
+                })
+                .collect()
+        })
+        .collect();
     Ok(out)
 }
 
@@ -163,18 +155,13 @@ async fn run_slt_files() {
     );
 
     // Optional filter via env var SLT_FILTER=substring to run only matching files.
-    let selected: Vec<PathBuf> = match std::env::var("SLT_FILTER") {
-        Ok(stem) => entries
-            .iter()
-            .filter(|p| p.to_string_lossy().contains(&stem))
-            .cloned()
-            .collect(),
-        Err(_) => entries,
-    };
-    assert!(!selected.is_empty(), "SLT_FILTER matched no files",);
+    if let Ok(stem) = std::env::var("SLT_FILTER") {
+        entries.retain(|p| p.to_string_lossy().contains(&stem));
+    }
+    assert!(!entries.is_empty(), "SLT_FILTER matched no files");
 
     let mut failures: Vec<String> = Vec::new();
-    for path in selected {
+    for path in entries {
         eprintln!("[sqllogictest] running {}", path.display());
         let mut runner = sqllogictest::Runner::new(|| async { Ok(PgFunctionsDb::new()) });
         if let Err(e) = runner.run_file_async(&path).await {

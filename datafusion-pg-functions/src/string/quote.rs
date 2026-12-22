@@ -14,21 +14,17 @@
 //! `quote_nullable` differs from `quote_literal` only on `NULL` input: it
 //! returns the unquoted string `NULL` rather than a null value.
 
-use std::sync::Arc;
-
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
+use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
-};
+use datafusion::logical_expr::{Signature, Volatility};
+
+use super::{map_utf8, simple_udf};
 
 /// Render `s` as an SQL literal. If `s` contains a backslash, Postgres emits
 /// the `E'...'` form with single quotes and backslashes doubled; otherwise
 /// the plain `'...'` form with single quotes doubled.
 /// (Both behaviors verified against PostgreSQL 18.)
-fn pg_quote_literal(s: &str) -> String {
+pub(crate) fn pg_quote_literal(s: &str) -> String {
     let quotes_doubled = s.replace('\'', "''");
     if s.contains('\\') {
         format!("E'{}'", quotes_doubled.replace('\\', "\\\\"))
@@ -37,139 +33,34 @@ fn pg_quote_literal(s: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// quote_literal(text) → text
-// ---------------------------------------------------------------------------
+simple_udf!(
+    /// PostgreSQL `quote_literal(text)`.
+    QuoteLiteralUDF,
+    create_quote_literal_udf,
+    "quote_literal",
+    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    returns = DataType::Utf8,
+    invoke = |args| map_utf8::<_, StringArray>(args, |v| Ok(v.map(pg_quote_literal))),
+);
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct QuoteLiteralUDF {
-    signature: Signature,
-}
-
-impl Default for QuoteLiteralUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![DataType::Utf8])],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for QuoteLiteralUDF {
-    fn name(&self) -> &str {
-        "quote_literal"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let typed = arr.as_string::<i32>();
-                let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        builder.append_value(pg_quote_literal(typed.value(i)));
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Utf8(Some(pg_quote_literal(s))),
-            )),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-            }
-            _ => Err(DataFusionError::Internal(
-                "quote_literal: unexpected argument type".into(),
-            )),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// quote_nullable(text) → text
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct QuoteNullableUDF {
-    signature: Signature,
-}
-
-impl Default for QuoteNullableUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![DataType::Utf8])],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for QuoteNullableUDF {
-    fn name(&self) -> &str {
-        "quote_nullable"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let typed = arr.as_string::<i32>();
-                let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_value("NULL");
-                    } else {
-                        builder.append_value(pg_quote_literal(typed.value(i)));
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Utf8(Some(pg_quote_literal(s))),
-            )),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Utf8(Some("NULL".into())),
-            )),
-            _ => Err(DataFusionError::Internal(
-                "quote_nullable: unexpected argument type".into(),
-            )),
-        }
-    }
-}
-
-pub fn create_quote_literal_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(QuoteLiteralUDF::default())
-}
-
-pub fn create_quote_nullable_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(QuoteNullableUDF::default())
-}
+simple_udf!(
+    /// PostgreSQL `quote_nullable(text)`.
+    QuoteNullableUDF,
+    create_quote_nullable_udf,
+    "quote_nullable",
+    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    returns = DataType::Utf8,
+    invoke = |args| {
+        map_utf8::<_, StringArray>(args, |v| {
+            Ok(Some(v.map_or_else(|| "NULL".to_string(), pg_quote_literal)))
+        })
+    },
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{Array, AsArray};
     use datafusion::prelude::SessionContext;
 
     async fn run_str(ctx: &SessionContext, sql: &str) -> Option<String> {

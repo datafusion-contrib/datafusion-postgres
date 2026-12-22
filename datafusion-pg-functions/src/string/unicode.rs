@@ -22,101 +22,65 @@
 //! characters (category `Co`, assigned) correctly return `true`, and reserved
 //! codepoints (e.g. U+0378, category `Cn`) correctly return `false`.
 
-use std::sync::Arc;
-
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBuilder, StringBuilder};
+use datafusion::arrow::array::{BooleanArray, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
-};
+use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion::logical_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 use icu_casemap::CaseMapper;
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 use unicode_normalization::UnicodeNormalization;
 
+use super::{map_utf8, simple_udf};
+
 // ---------------------------------------------------------------------------
 // normalize(text [, form]) → text
 // ---------------------------------------------------------------------------
 
-fn normalize_str(s: &str, form: &str) -> Result<String> {
+/// The normalizer for a PostgreSQL normalization form name, if valid.
+fn normalizer(form: &str) -> Option<fn(&str) -> String> {
     match form.to_uppercase().as_str() {
-        "NFC" => Ok(s.nfc().collect()),
-        "NFD" => Ok(s.nfd().collect()),
-        "NFKC" => Ok(s.nfkc().collect()),
-        "NFKD" => Ok(s.nfkd().collect()),
-        _ => Err(DataFusionError::Execution(format!(
-            "normalize: unsupported normalization form '{form}'. \
-             Must be one of NFC, NFD, NFKC, NFKD."
-        ))),
+        "NFC" => Some(|s| s.nfc().collect()),
+        "NFD" => Some(|s| s.nfd().collect()),
+        "NFKC" => Some(|s| s.nfkc().collect()),
+        "NFKD" => Some(|s| s.nfkd().collect()),
+        _ => None,
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct NormalizeUDF {
-    signature: Signature,
-}
-
-impl Default for NormalizeUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::Exact(vec![DataType::Utf8]),
-                    TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
-                ],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for NormalizeUDF {
-    fn name(&self) -> &str {
-        "normalize"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let text_arg = &args.args[0];
-        let form = match args.args.get(1) {
-            Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(f)))) => f.clone(),
-            _ => "NFC".to_string(),
+fn normalize(args: &[ColumnarValue]) -> Result<ColumnarValue> {
+    let form = match args.get(1) {
+        Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(f)))) => f.as_str(),
+        _ => "NFC",
+    };
+    let normalize = normalizer(form);
+    map_utf8::<_, StringArray>(&args[..1], |v| {
+        let Some(s) = v else { return Ok(None) };
+        let Some(normalize) = normalize else {
+            return exec_err!(
+                "normalize: unsupported normalization form '{form}'. \
+                 Must be one of NFC, NFD, NFKC, NFKD."
+            );
         };
-
-        match text_arg {
-            ColumnarValue::Array(arr) => {
-                let typed = arr.as_string::<i32>();
-                let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        builder.append_value(normalize_str(typed.value(i), &form)?);
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Utf8(Some(normalize_str(s, &form)?)),
-            )),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-            }
-            _ => Err(DataFusionError::Internal(
-                "normalize: unexpected argument type".into(),
-            )),
-        }
-    }
+        Ok(Some(normalize(s)))
+    })
 }
+
+simple_udf!(
+    /// PostgreSQL `normalize(text [, form])`.
+    NormalizeUDF,
+    create_normalize_udf,
+    "normalize",
+    signature = Signature::one_of(
+        vec![
+            TypeSignature::Exact(vec![DataType::Utf8]),
+            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
+        ],
+        Volatility::Immutable,
+    ),
+    returns = DataType::Utf8,
+    invoke = normalize,
+);
 
 // ---------------------------------------------------------------------------
 // casefold(text) → text — full Unicode case folding
@@ -128,69 +92,18 @@ impl ScalarUDFImpl for NormalizeUDF {
 /// `İ`→`i`, `ẞ`→`ß`, and non-contextual final sigma.
 fn casefold_str(s: &str) -> String {
     let cm = CaseMapper::new();
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        out.push(cm.simple_lowercase(c));
-    }
-    out
+    s.chars().map(|c| cm.simple_lowercase(c)).collect()
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct CasefoldUDF {
-    signature: Signature,
-}
-
-impl Default for CasefoldUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![DataType::Utf8])],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for CasefoldUDF {
-    fn name(&self) -> &str {
-        "casefold"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let typed = arr.as_string::<i32>();
-                let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        builder.append_value(casefold_str(typed.value(i)));
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Utf8(Some(casefold_str(s))),
-            )),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-            }
-            _ => Err(DataFusionError::Internal(
-                "casefold: unexpected argument type".into(),
-            )),
-        }
-    }
-}
+simple_udf!(
+    /// PostgreSQL `casefold(text)`.
+    CasefoldUDF,
+    create_casefold_udf,
+    "casefold",
+    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    returns = DataType::Utf8,
+    invoke = |args| map_utf8::<_, StringArray>(args, |v| Ok(v.map(casefold_str))),
+);
 
 // ---------------------------------------------------------------------------
 // unicode_assigned(text) → boolean
@@ -205,62 +118,15 @@ fn is_unicode_assigned(s: &str) -> bool {
         .all(|ch| gc.get(ch) != GeneralCategory::Unassigned)
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct UnicodeAssignedUDF {
-    signature: Signature,
-}
-
-impl Default for UnicodeAssignedUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![DataType::Utf8])],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for UnicodeAssignedUDF {
-    fn name(&self) -> &str {
-        "unicode_assigned"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Boolean)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let typed = arr.as_string::<i32>();
-                let mut builder = BooleanBuilder::with_capacity(typed.len());
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        builder.append_value(is_unicode_assigned(typed.value(i)));
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Boolean(Some(is_unicode_assigned(s))),
-            )),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)))
-            }
-            _ => Err(DataFusionError::Internal(
-                "unicode_assigned: unexpected argument type".into(),
-            )),
-        }
-    }
-}
+simple_udf!(
+    /// PostgreSQL `unicode_assigned(text)`.
+    UnicodeAssignedUDF,
+    create_unicode_assigned_udf,
+    "unicode_assigned",
+    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    returns = DataType::Boolean,
+    invoke = |args| map_utf8::<_, BooleanArray>(args, |v| Ok(v.map(is_unicode_assigned))),
+);
 
 // ---------------------------------------------------------------------------
 // unistr(text) → text
@@ -271,33 +137,28 @@ impl ScalarUDFImpl for UnicodeAssignedUDF {
 /// Verified against PostgreSQL 18: any other backslash sequence — including
 /// `\n`, `\\` and short `\+` forms — is an error, not a pass-through.
 fn decode_unistr(s: &str) -> Result<String> {
-    fn push_codepoint(out: &mut String, hex: &str) -> Result<()> {
-        let cp = u32::from_str_radix(hex, 16).map_err(|_| {
-            DataFusionError::Execution(format!("unistr: invalid hex escape \\{hex}"))
-        })?;
-        let c = char::from_u32(cp).ok_or_else(|| {
-            DataFusionError::Execution(format!("unistr: invalid Unicode codepoint U+{cp:04X}"))
-        })?;
+    fn push_codepoint(out: &mut String, cp: u32) -> Result<()> {
+        let c = char::from_u32(cp)
+            .ok_or_else(|| exec_datafusion_err!("unistr: invalid Unicode codepoint U+{cp:04X}"))?;
         out.push(c);
         Ok(())
     }
 
-    /// Consume exactly `n` hex digits from `chars`; error if fewer.
-    fn take_hex<I: Iterator<Item = char>>(chars: &mut I, n: usize) -> Result<String> {
-        let mut hex = String::with_capacity(n);
-        for _ in 0..n {
-            match chars.next() {
-                Some(c) if c.is_ascii_hexdigit() => hex.push(c),
-                other => {
-                    return Err(DataFusionError::Execution(format!(
-                        "unistr: invalid Unicode escape (expected {n} hex digits, \
-                         got {hex:?} then {other:?}); escapes must be \\XXXX, \
-                         \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX"
-                    )));
-                }
-            }
+    /// Consume exactly `n` hex digits from `chars` onto `acc`; error if fewer.
+    /// At most 8 digits are read, so the result fits in a `u32`.
+    fn take_hex<I: Iterator<Item = char>>(chars: &mut I, n: usize, mut acc: u32) -> Result<u32> {
+        for i in 0..n {
+            let next = chars.next();
+            let Some(d) = next.and_then(|c| c.to_digit(16)) else {
+                return exec_err!(
+                    "unistr: invalid Unicode escape (expected {n} hex digits, \
+                     got {i} digits then {next:?}); escapes must be \\XXXX, \
+                     \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX"
+                );
+            };
+            acc = acc * 16 + d;
         }
-        Ok(hex)
+        Ok(acc)
     }
 
     let mut out = String::with_capacity(s.len());
@@ -308,103 +169,39 @@ fn decode_unistr(s: &str) -> Result<String> {
             continue;
         }
         match chars.next() {
-            Some('u') => push_codepoint(&mut out, &take_hex(&mut chars, 4)?)?,
-            Some('U') => push_codepoint(&mut out, &take_hex(&mut chars, 8)?)?,
-            Some('+') => push_codepoint(&mut out, &take_hex(&mut chars, 6)?)?,
+            Some('u') => push_codepoint(&mut out, take_hex(&mut chars, 4, 0)?)?,
+            Some('U') => push_codepoint(&mut out, take_hex(&mut chars, 8, 0)?)?,
+            Some('+') => push_codepoint(&mut out, take_hex(&mut chars, 6, 0)?)?,
             Some(c) if c.is_ascii_hexdigit() => {
                 // Bare \XXXX form: the digit just read is the first of four.
-                let mut hex = String::with_capacity(4);
-                hex.push(c);
-                hex.push_str(&take_hex(&mut chars, 3)?);
-                push_codepoint(&mut out, &hex)?;
+                let first = c.to_digit(16).unwrap_or_default();
+                push_codepoint(&mut out, take_hex(&mut chars, 3, first)?)?;
             }
             other => {
-                return Err(DataFusionError::Execution(format!(
+                return exec_err!(
                     "unistr: invalid Unicode escape \\{other:?}; escapes must be \
                      \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX"
-                )));
+                );
             }
         }
     }
     Ok(out)
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct UnistrUDF {
-    signature: Signature,
-}
-
-impl Default for UnistrUDF {
-    fn default() -> Self {
-        Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![DataType::Utf8])],
-                Volatility::Immutable,
-            ),
-        }
-    }
-}
-
-impl ScalarUDFImpl for UnistrUDF {
-    fn name(&self) -> &str {
-        "unistr"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Array(arr) => {
-                let typed = arr.as_string::<i32>();
-                let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-                for i in 0..typed.len() {
-                    if typed.is_null(i) {
-                        builder.append_null();
-                    } else {
-                        builder.append_value(decode_unistr(typed.value(i))?);
-                    }
-                }
-                Ok(ColumnarValue::Array(Arc::new(builder.finish()) as ArrayRef))
-            }
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Utf8(Some(decode_unistr(s)?)),
-            )),
-            ColumnarValue::Scalar(ScalarValue::Utf8(None)) => {
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-            }
-            _ => Err(DataFusionError::Internal(
-                "unistr: unexpected argument type".into(),
-            )),
-        }
-    }
-}
-
-pub fn create_normalize_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(NormalizeUDF::default())
-}
-
-pub fn create_casefold_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(CasefoldUDF::default())
-}
-
-pub fn create_unicode_assigned_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(UnicodeAssignedUDF::default())
-}
-
-pub fn create_unistr_udf() -> ScalarUDF {
-    ScalarUDF::new_from_impl(UnistrUDF::default())
-}
+simple_udf!(
+    /// PostgreSQL `unistr(text)`.
+    UnistrUDF,
+    create_unistr_udf,
+    "unistr",
+    signature = Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+    returns = DataType::Utf8,
+    invoke = |args| map_utf8::<_, StringArray>(args, |v| v.map(decode_unistr).transpose()),
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{Array, AsArray};
     use datafusion::prelude::SessionContext;
 
     async fn run_str(ctx: &SessionContext, sql: &str) -> Option<String> {

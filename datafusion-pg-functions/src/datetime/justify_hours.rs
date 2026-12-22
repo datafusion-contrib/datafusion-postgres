@@ -36,89 +36,23 @@
 //! - **Overflow:** like PostgreSQL, a day field that overflows `i32` is an
 //!   error (`interval out of range`), which fails the query.
 
-use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
-use datafusion::common::{Result, exec_err};
-use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-};
+use datafusion::arrow::datatypes::IntervalMonthDayNano;
+use datafusion::common::Result;
+use datafusion::logical_expr::ScalarUDF;
 
-use super::interval::{NANOS_PER_DAY, OUT_OF_RANGE, map_interval_array, single_interval_signature};
+use super::interval::{borrow_day, interval_map_udf, time_to_days};
 
 /// Create the PostgreSQL `justify_hours(interval)` UDF.
 pub fn create_justify_hours_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(JustifyHoursUDF::default())
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct JustifyHoursUDF {
-    signature: Signature,
-}
-
-impl Default for JustifyHoursUDF {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl JustifyHoursUDF {
-    pub fn new() -> Self {
-        Self {
-            signature: single_interval_signature(),
-        }
-    }
-}
-
-impl ScalarUDFImpl for JustifyHoursUDF {
-    fn name(&self) -> &str {
-        "justify_hours"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Interval(IntervalUnit::MonthDayNano))
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let args = ColumnarValue::values_to_arrays(&args.args)?;
-        if args.len() != 1 {
-            return exec_err!("justify_hours requires 1 argument, got {}", args.len());
-        }
-        Ok(ColumnarValue::Array(justify_hours_array(&args[0])?))
-    }
-}
-
-/// Apply `justify_hours` to every element of an interval array.
-fn justify_hours_array(input: &ArrayRef) -> Result<ArrayRef> {
-    map_interval_array("justify_hours", input, justify_hours)
-}
+interval_map_udf!(JustifyHoursUDF, "justify_hours", justify_hours);
 
 /// Core of PostgreSQL's `interval_justify_hours`, on Arrow interval fields.
 fn justify_hours(months: i32, days: i32, nanos: i64) -> Result<IntervalMonthDayNano> {
-    // Split whole days off the time field. Rust's `/` and `%` truncate
-    // toward zero, matching PostgreSQL's TMODULO macro.
-    let whole_days = nanos / NANOS_PER_DAY;
-    let mut time = nanos % NANOS_PER_DAY;
-
-    // |nanos| / NANOS_PER_DAY is at most ~106,752, so this cast is lossless.
-    let mut days = match days.checked_add(whole_days as i32) {
-        Some(d) => d,
-        None => return exec_err!("{OUT_OF_RANGE}"),
-    };
-
-    // Borrow one day so that the day and time fields share a sign. This moves
-    // `days` toward zero, so it cannot overflow.
-    if days > 0 && time < 0 {
-        time += NANOS_PER_DAY;
-        days -= 1;
-    } else if days < 0 && time > 0 {
-        time -= NANOS_PER_DAY;
-        days += 1;
-    }
-
+    let (days, time) = time_to_days(days, nanos)?;
+    let (days, time) = borrow_day(days, time);
     Ok(IntervalMonthDayNano::new(months, days, time))
 }
 
@@ -130,20 +64,15 @@ mod tests {
     use datafusion::arrow::array::{
         Array, AsArray, IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
     };
-    use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNanoType};
+    use datafusion::arrow::datatypes::{
+        DataType, IntervalDayTime, IntervalMonthDayNanoType, IntervalUnit,
+    };
     use datafusion::prelude::SessionContext;
 
-    const NANOS_PER_MICRO: i64 = 1_000;
-    const NANOS_PER_SEC: i64 = 1_000_000_000;
-    const NANOS_PER_HOUR: i64 = 3_600 * NANOS_PER_SEC;
+    use datafusion::arrow::array::ArrayRef;
 
-    fn mdn(months: i32, days: i32, nanos: i64) -> IntervalMonthDayNano {
-        IntervalMonthDayNano::new(months, days, nanos)
-    }
-
-    fn hours(h: i64) -> i64 {
-        h * NANOS_PER_HOUR
-    }
+    use crate::datetime::interval::map_interval_array;
+    use crate::datetime::interval::test_util::*;
 
     /// Expected values were recorded from PostgreSQL 16.15.
     #[test]
@@ -254,7 +183,7 @@ mod tests {
             Some(mdn(0, 1, hours(-1))),
             Some(mdn(3, 0, hours(-49))),
         ]));
-        let out = justify_hours_array(&input).unwrap();
+        let out = map_interval_array(&input, justify_hours).unwrap();
         let out = out.as_primitive::<IntervalMonthDayNanoType>();
         assert_eq!(out.len(), 4);
         assert_eq!(out.value(0), mdn(0, 1, hours(1)));
@@ -268,7 +197,7 @@ mod tests {
         let input: ArrayRef = Arc::new(IntervalMonthDayNanoArray::from(Vec::<
             Option<IntervalMonthDayNano>,
         >::new()));
-        let out = justify_hours_array(&input).unwrap();
+        let out = map_interval_array(&input, justify_hours).unwrap();
         assert_eq!(out.len(), 0);
         assert_eq!(
             out.data_type(),
@@ -283,7 +212,7 @@ mod tests {
             Some(IntervalDayTime::new(1, -3_600_000)),
             None,
         ]));
-        let out = justify_hours_array(&input).unwrap();
+        let out = map_interval_array(&coerced(&input), justify_hours).unwrap();
         let out = out.as_primitive::<IntervalMonthDayNanoType>();
         assert_eq!(out.value(0), mdn(0, 1, hours(1)));
         assert_eq!(out.value(1), mdn(0, 0, hours(23)));
@@ -293,7 +222,7 @@ mod tests {
     #[test]
     fn year_month_input_is_unchanged() {
         let input: ArrayRef = Arc::new(IntervalYearMonthArray::from(vec![Some(14), None]));
-        let out = justify_hours_array(&input).unwrap();
+        let out = map_interval_array(&coerced(&input), justify_hours).unwrap();
         let out = out.as_primitive::<IntervalMonthDayNanoType>();
         assert_eq!(out.value(0), mdn(14, 0, 0));
         assert!(out.is_null(1));

@@ -137,112 +137,66 @@ pub mod xml;
 /// categories are compiled in.
 ///
 /// Returns the number of UDFs that were registered.
-#[cfg_attr(
-    not(any(
-        feature = "math",
-        feature = "string",
-        feature = "binary",
-        feature = "bitstring",
-        feature = "conditional",
-        feature = "datetime",
-        feature = "crypto",
-        feature = "array",
-        feature = "range",
-        feature = "json",
-        feature = "network",
-        feature = "text_search",
-        feature = "uuid",
-        feature = "xml",
-        feature = "system",
-        feature = "format",
-        feature = "geometric",
-        feature = "enum_type",
-        feature = "sequence",
-        feature = "row",
-    )),
-    allow(unused_variables, unused_mut)
-)]
 pub fn register_all(registry: &mut dyn FunctionRegistry) -> usize {
+    let categories: &[fn(&mut dyn FunctionRegistry) -> usize] = &[
+        #[cfg(feature = "math")]
+        numeric::register,
+        #[cfg(feature = "string")]
+        string::register,
+        #[cfg(feature = "binary")]
+        binary::register,
+        #[cfg(feature = "bitstring")]
+        bitstring::register,
+        #[cfg(feature = "conditional")]
+        conditional::register,
+        #[cfg(feature = "datetime")]
+        datetime::register,
+        #[cfg(feature = "crypto")]
+        crypto::register,
+        #[cfg(feature = "array")]
+        array::register,
+        #[cfg(feature = "range")]
+        range::register,
+        #[cfg(feature = "json")]
+        json::register,
+        #[cfg(feature = "network")]
+        network::register,
+        #[cfg(feature = "text_search")]
+        text_search::register,
+        #[cfg(feature = "uuid")]
+        uuid::register,
+        #[cfg(feature = "xml")]
+        xml::register,
+        #[cfg(feature = "system")]
+        system::register,
+        #[cfg(feature = "format")]
+        format::register,
+        #[cfg(feature = "geometric")]
+        geometric::register,
+        #[cfg(feature = "enum_type")]
+        enum_type::register,
+        #[cfg(feature = "sequence")]
+        sequence::register,
+        #[cfg(feature = "row")]
+        row::register,
+    ];
+    categories.iter().map(|register| register(registry)).sum()
+}
+
+/// Register `udfs` against `registry`, returning how many were registered.
+#[allow(dead_code, reason = "unused when no category feature is enabled")]
+pub(crate) fn register_udfs(
+    registry: &mut dyn FunctionRegistry,
+    udfs: impl IntoIterator<Item = datafusion::logical_expr::ScalarUDF>,
+) -> usize {
     let mut count = 0;
-    #[cfg(feature = "math")]
-    {
-        count += numeric::register(registry);
-    }
-    #[cfg(feature = "string")]
-    {
-        count += string::register(registry);
-    }
-    #[cfg(feature = "binary")]
-    {
-        count += binary::register(registry);
-    }
-    #[cfg(feature = "bitstring")]
-    {
-        count += bitstring::register(registry);
-    }
-    #[cfg(feature = "conditional")]
-    {
-        count += conditional::register(registry);
-    }
-    #[cfg(feature = "datetime")]
-    {
-        count += datetime::register(registry);
-    }
-    #[cfg(feature = "crypto")]
-    {
-        count += crypto::register(registry);
-    }
-    #[cfg(feature = "array")]
-    {
-        count += array::register(registry);
-    }
-    #[cfg(feature = "range")]
-    {
-        count += range::register(registry);
-    }
-    #[cfg(feature = "json")]
-    {
-        count += json::register(registry);
-    }
-    #[cfg(feature = "network")]
-    {
-        count += network::register(registry);
-    }
-    #[cfg(feature = "text_search")]
-    {
-        count += text_search::register(registry);
-    }
-    #[cfg(feature = "uuid")]
-    {
-        count += uuid::register(registry);
-    }
-    #[cfg(feature = "xml")]
-    {
-        count += xml::register(registry);
-    }
-    #[cfg(feature = "system")]
-    {
-        count += system::register(registry);
-    }
-    #[cfg(feature = "format")]
-    {
-        count += format::register(registry);
-    }
-    #[cfg(feature = "geometric")]
-    {
-        count += geometric::register(registry);
-    }
-    #[cfg(feature = "enum_type")]
-    {
-        count += enum_type::register(registry);
-    }
-    #[cfg(feature = "sequence")]
-    {
-        count += sequence::register(registry);
-    }
-    #[cfg(feature = "row")]
-    {
-        count += row::register(registry);
+    for udf in udfs {
+        // `register_udf` replaces same-name functions rather than failing; it
+        // only errors for registries that do not support registration, in
+        // which case skipping keeps registration best-effort.
+        if registry.register_udf(udf.into()).is_ok() {
+            count += 1;
+        }
     }
     count
 }
@@ -252,46 +206,20 @@ mod tests {
     use super::*;
     use datafusion::prelude::SessionContext;
 
-    /// `register_all` must succeed against a stock SessionContext. With the
-    /// default features this registers the math UDFs; with `--no-default-features`
-    /// it registers nothing and returns 0.
+    /// `register_all` must succeed against a stock SessionContext, and
+    /// register nothing when no category with UDFs is enabled.
     #[test]
     fn register_all_runs_against_fresh_context() {
         let mut ctx = SessionContext::new();
         let n = register_all(&mut ctx);
-        #[cfg(feature = "math")]
-        assert!(n > 0, "default features should register math UDFs");
-        #[cfg(not(feature = "math"))]
-        assert_eq!(n, 0, "with no features enabled, nothing is registered");
-    }
-
-    /// With `default-features = false` and no features selected, the crate
-    /// must still compile and `register_all` must be a no-op returning 0.
-    #[cfg(not(any(
-        feature = "math",
-        feature = "string",
-        feature = "binary",
-        feature = "bitstring",
-        feature = "conditional",
-        feature = "datetime",
-        feature = "crypto",
-        feature = "array",
-        feature = "range",
-        feature = "json",
-        feature = "network",
-        feature = "text_search",
-        feature = "uuid",
-        feature = "xml",
-        feature = "system",
-        feature = "format",
-        feature = "geometric",
-        feature = "enum_type",
-        feature = "sequence",
-        feature = "row",
-    )))]
-    #[test]
-    fn no_features_compiles_and_is_noop() {
-        let mut ctx = SessionContext::new();
-        assert_eq!(register_all(&mut ctx), 0);
+        if cfg!(any(
+            feature = "math",
+            feature = "string",
+            feature = "datetime"
+        )) {
+            assert!(n > 0, "enabled categories should register UDFs");
+        } else {
+            assert_eq!(n, 0, "with no UDF category enabled, nothing is registered");
+        }
     }
 }
