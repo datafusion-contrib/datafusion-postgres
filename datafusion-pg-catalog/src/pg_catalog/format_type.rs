@@ -1,71 +1,26 @@
 use std::sync::Arc;
 
-use datafusion::common::internal_err;
-use datafusion::{
-    arrow::{
-        array::{Array, PrimitiveArray, StringBuilder},
-        datatypes::{DataType, Int32Type},
-    },
-    common::{
-        DataFusionError,
-        cast::{as_int32_array, as_int64_array},
-    },
-    logical_expr::{
-        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-        Volatility,
-    },
+use datafusion::arrow::array::{AsArray, StringArray};
+use datafusion::arrow::datatypes::{DataType, Int32Type};
+use datafusion::common::DataFusionError;
+use datafusion::common::types::logical_int32;
+use datafusion::common::utils::take_function_args;
+use datafusion::logical_expr::{
+    Coercion, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    TypeSignatureClass, Volatility,
 };
 
+/// Both arguments are coerced to `Int32` by [`FormatTypeUDF`]'s signature.
 pub(crate) fn format_type_impl(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
-    let args = ColumnarValue::values_to_arrays(args)?;
-    let type_oids = match &args[0].data_type() {
-        DataType::Int32 => as_int32_array(&args[0])?,
-        DataType::Int64 => {
-            let oid_i64 = as_int64_array(&args[0])?;
-            &PrimitiveArray::<Int32Type>::from_iter(oid_i64.iter().map(|v| v.map(|x| x as i32)))
-        }
-        _ => {
-            return internal_err!(
-                "Unexpected oid type in format_type: {}",
-                args[0].data_type()
-            );
-        }
-    };
-
-    let typemods = match &args[1].data_type() {
-        DataType::Int32 => as_int32_array(&args[1])?,
-        DataType::Int64 => {
-            let oid_i64 = as_int64_array(&args[1])?;
-            &PrimitiveArray::<Int32Type>::from_iter(oid_i64.iter().map(|v| v.map(|x| x as i32)))
-        }
-        _ => {
-            return internal_err!(
-                "Unexpected oid type in format_type: {}",
-                args[1].data_type()
-            );
-        }
-    };
-
-    let mut result = StringBuilder::new();
-
-    for i in 0..type_oids.len() {
-        if type_oids.is_null(i) {
-            result.append_null();
-            continue;
-        }
-
-        let type_oid = type_oids.value(i);
-        let typemod = if typemods.is_null(i) {
-            -1
-        } else {
-            typemods.value(i)
-        };
-
-        let formatted_type = format_postgres_type(type_oid, typemod);
-        result.append_value(formatted_type);
-    }
-
-    Ok(ColumnarValue::Array(Arc::new(result.finish())))
+    let [type_oids, typemods] =
+        take_function_args("format_type", ColumnarValue::values_to_arrays(args)?)?;
+    let formatted: StringArray = type_oids
+        .as_primitive::<Int32Type>()
+        .iter()
+        .zip(typemods.as_primitive::<Int32Type>())
+        .map(|(oid, typemod)| oid.map(|oid| format_postgres_type(oid, typemod.unwrap_or(-1))))
+        .collect();
+    Ok(ColumnarValue::Array(Arc::new(formatted)))
 }
 
 /// Format PostgreSQL type based on OID and type modifier
@@ -227,6 +182,10 @@ fn get_array_base_type(array_oid: i32) -> Option<i32> {
     }
 }
 
+fn int32_coercion() -> Coercion {
+    Coercion::new_implicit_native(logical_int32(), vec![TypeSignatureClass::Integer])
+}
+
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub struct FormatTypeUDF {
     signature: Signature,
@@ -235,13 +194,8 @@ pub struct FormatTypeUDF {
 impl FormatTypeUDF {
     pub(crate) fn new() -> Self {
         Self {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::Exact(vec![DataType::Int32, DataType::Int32]),
-                    TypeSignature::Exact(vec![DataType::Int32, DataType::Int64]),
-                    TypeSignature::Exact(vec![DataType::Int64, DataType::Int32]),
-                    TypeSignature::Exact(vec![DataType::Int64, DataType::Int64]),
-                ],
+            signature: Signature::coercible(
+                vec![int32_coercion(), int32_coercion()],
                 Volatility::Stable,
             ),
         }

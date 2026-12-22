@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListBuilder, StringBuilder};
+use datafusion::arrow::array::{ArrayRef, AsArray, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::exec_err;
 use datafusion::error::Result;
@@ -23,17 +23,15 @@ pub fn create_quote_ident_udf() -> ScalarUDF {
                 // 1. If identifier is already quoted and contains no special chars, return as-is
                 // 2. If identifier contains no special chars and is not a reserved word, return as-is
                 // 3. Otherwise, wrap in double quotes and escape any internal double quotes
-                let quoted = if ident.starts_with('"') && ident.ends_with('"') {
+                if ident.starts_with('"') && ident.ends_with('"') {
                     // Already quoted, just escape internal quotes
-                    ident.replace('"', "\"\"")
+                    builder.append_value(ident.replace('"', "\"\""));
                 } else if needs_quoting(ident) {
                     // Needs quoting - wrap in quotes and escape internal quotes
-                    format!("\"{}\"", ident.replace('"', "\"\""))
+                    builder.append_value(format!("\"{}\"", ident.replace('"', "\"\"")));
                 } else {
-                    // No quoting needed
-                    ident.to_string()
-                };
-                builder.append_value(&quoted);
+                    builder.append_value(ident);
+                }
             } else {
                 builder.append_null();
             }
@@ -101,17 +99,13 @@ impl ScalarUDFImpl for ParseIdentUDF {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let args = ColumnarValue::values_to_arrays(&args.args)?;
         let string_array = args[0].as_string::<i32>();
-        let strict_mode = if args.len() > 1 {
-            args[1].as_boolean()
-        } else {
-            &datafusion::arrow::array::BooleanArray::from(vec![false; string_array.len()])
-        };
+        let strict_mode = args.get(1).map(|a| a.as_boolean());
 
         let mut builder = ListBuilder::new(StringBuilder::new());
 
         for (i, ident) in string_array.iter().enumerate() {
             if let Some(ident) = ident {
-                let strict = strict_mode.value(i);
+                let strict = strict_mode.is_some_and(|s| s.value(i));
                 match parse_ident_string(ident, strict) {
                     Ok(parts) => {
                         for part in parts {
@@ -241,7 +235,7 @@ fn needs_quoting(ident: &str) -> bool {
 
 /// Check if identifier is a PostgreSQL reserved word
 fn is_reserved_word(word: &str) -> bool {
-    let reserved_words = [
+    const RESERVED_WORDS: &[&str] = &[
         "ALL",
         "ANALYSE",
         "ANALYZE",
@@ -343,7 +337,7 @@ fn is_reserved_word(word: &str) -> bool {
         "WITH",
     ];
 
-    reserved_words.contains(&word.to_uppercase().as_str())
+    RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(word))
 }
 
 #[cfg(test)]

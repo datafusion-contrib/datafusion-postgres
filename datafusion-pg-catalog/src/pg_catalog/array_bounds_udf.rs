@@ -16,12 +16,12 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Builder};
-use datafusion::arrow::datatypes::{DataType, Int32Type, Int64Type};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array};
+use datafusion::arrow::datatypes::{DataType, Int64Type};
+use datafusion::common::utils::take_function_args;
 use datafusion::common::{DataFusionError, internal_err};
 use datafusion::logical_expr::{
-    ArrayFunctionArgument, ArrayFunctionSignature, ColumnarValue, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 
 /// Length of a list at a given 1-based dimension, with Postgres NULL semantics.
@@ -55,121 +55,70 @@ fn length_at_dim(arr: Option<ArrayRef>, dim: i64) -> Option<usize> {
     }
 }
 
-/// Read the per-row dimension argument as `Option<i64>`, accepting either
-/// Postgres `integer` (Int32) or `bigint` (Int64).
-fn extract_dims(arg: &ArrayRef) -> Result<Vec<Option<i64>>, DataFusionError> {
-    let dims = match arg.data_type() {
-        DataType::Int32 => arg
-            .as_primitive::<Int32Type>()
-            .iter()
-            .map(|v| v.map(|x| x as i64))
-            .collect(),
-        DataType::Int64 => arg.as_primitive::<Int64Type>().iter().collect(),
-        other => {
-            return internal_err!("array dimension must be an integer, got {other}");
-        }
-    };
-    Ok(dims)
-}
-
 /// Core implementation shared by `array_upper` and `array_lower`.
 ///
 /// `upper` selects the upper bound (the length at the dimension); otherwise the
-/// lower bound (always 1 for Arrow's 1-based lists) is produced.
+/// lower bound (always 1 for Arrow's 1-based lists) is produced. The dimension
+/// is an `Int64` and a top-level `FixedSizeList` arrives as a `List`, both
+/// guaranteed by [`Signature::array_and_index`]'s coercion.
 fn array_bounds_impl(
     args: &[ColumnarValue],
     upper: bool,
 ) -> Result<ColumnarValue, DataFusionError> {
-    let args = ColumnarValue::values_to_arrays(args)?;
-    if args.len() != 2 {
-        return internal_err!(
-            "array_upper/array_lower expect exactly 2 arguments, got {}",
-            args.len()
-        );
-    }
-    let list_arr = &args[0];
-    let dims = extract_dims(&args[1])?;
+    let [list_arr, dims] = take_function_args(
+        "array_upper/array_lower",
+        ColumnarValue::values_to_arrays(args)?,
+    )?;
+    let dims = dims.as_primitive::<Int64Type>();
 
-    let rows = list_arr.len();
-    let mut out = Int32Builder::with_capacity(rows);
-
-    let build = |row: Option<ArrayRef>, dim: Option<i64>, out: &mut Int32Builder| match dim {
-        // Null dimension -> NULL result.
-        None => out.append_null(),
-        Some(d) => match length_at_dim(row, d) {
-            // Empty / out-of-range dimension -> NULL (Postgres semantics).
-            None => out.append_null(),
-            Some(len) if upper => out.append_value(len as i32),
-            // Lower bound of a present 1-based dimension is always 1.
-            Some(_) => out.append_value(1),
-        },
+    let bound = |(row, dim): (Option<ArrayRef>, Option<i64>)| {
+        let len = length_at_dim(row, dim?)?;
+        Some(if upper { len as i32 } else { 1 })
     };
-
-    match list_arr.data_type() {
-        DataType::List(_) => {
-            let l = list_arr.as_list::<i32>();
-            for (row, dim) in l.iter().zip(dims.iter().copied()) {
-                build(row, dim, &mut out);
-            }
-        }
-        DataType::LargeList(_) => {
-            let l = list_arr.as_list::<i64>();
-            for (row, dim) in l.iter().zip(dims.iter().copied()) {
-                build(row, dim, &mut out);
-            }
-        }
-        DataType::FixedSizeList(_, _) => {
-            let l = list_arr.as_fixed_size_list();
-            for (row, dim) in l.iter().zip(dims.iter().copied()) {
-                build(row, dim, &mut out);
-            }
-        }
+    let bounds: Int32Array = match list_arr.data_type() {
+        DataType::List(_) => list_arr
+            .as_list::<i32>()
+            .iter()
+            .zip(dims)
+            .map(bound)
+            .collect(),
+        DataType::LargeList(_) => list_arr
+            .as_list::<i64>()
+            .iter()
+            .zip(dims)
+            .map(bound)
+            .collect(),
         other => {
             return internal_err!("array_upper/array_lower expect a list argument, got {other}");
         }
-    }
+    };
 
-    Ok(ColumnarValue::Array(Arc::new(out.finish())))
+    Ok(ColumnarValue::Array(Arc::new(bounds)))
 }
 
-fn two_arg_array_signature() -> Signature {
-    Signature::one_of(
-        vec![TypeSignature::ArraySignature(
-            ArrayFunctionSignature::Array {
-                arguments: vec![ArrayFunctionArgument::Array, ArrayFunctionArgument::Index],
-                array_coercion: None,
-            },
-        )],
-        Volatility::Immutable,
-    )
-}
-
+/// `array_upper` / `array_lower`, selected by `upper`.
 #[derive(Debug, Hash, PartialEq, Eq)]
-pub struct ArrayUpperUDF {
+pub struct ArrayBoundsUDF {
+    upper: bool,
     signature: Signature,
 }
 
-impl Default for ArrayUpperUDF {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ArrayUpperUDF {
-    pub fn new() -> Self {
+impl ArrayBoundsUDF {
+    pub fn new(upper: bool) -> Self {
         Self {
-            signature: two_arg_array_signature(),
+            upper,
+            signature: Signature::array_and_index(Volatility::Immutable),
         }
     }
-
-    pub fn into_scalar_udf(self) -> ScalarUDF {
-        ScalarUDF::new_from_impl(self)
-    }
 }
 
-impl ScalarUDFImpl for ArrayUpperUDF {
+impl ScalarUDFImpl for ArrayBoundsUDF {
     fn name(&self) -> &str {
-        "array_upper"
+        if self.upper {
+            "array_upper"
+        } else {
+            "array_lower"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -181,59 +130,18 @@ impl ScalarUDFImpl for ArrayUpperUDF {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue, DataFusionError> {
-        array_bounds_impl(&args.args, true)
-    }
-}
-
-#[derive(Debug, Hash, PartialEq, Eq)]
-pub struct ArrayLowerUDF {
-    signature: Signature,
-}
-
-impl Default for ArrayLowerUDF {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ArrayLowerUDF {
-    pub fn new() -> Self {
-        Self {
-            signature: two_arg_array_signature(),
-        }
-    }
-
-    pub fn into_scalar_udf(self) -> ScalarUDF {
-        ScalarUDF::new_from_impl(self)
-    }
-}
-
-impl ScalarUDFImpl for ArrayLowerUDF {
-    fn name(&self) -> &str {
-        "array_lower"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, DataFusionError> {
-        Ok(DataType::Int32)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue, DataFusionError> {
-        array_bounds_impl(&args.args, false)
+        array_bounds_impl(&args.args, self.upper)
     }
 }
 
 /// Create the PostgreSQL `array_upper` UDF.
 pub fn create_array_upper_udf() -> ScalarUDF {
-    ArrayUpperUDF::new().into_scalar_udf()
+    ArrayBoundsUDF::new(true).into()
 }
 
 /// Create the PostgreSQL `array_lower` UDF.
 pub fn create_array_lower_udf() -> ScalarUDF {
-    ArrayLowerUDF::new().into_scalar_udf()
+    ArrayBoundsUDF::new(false).into()
 }
 
 #[cfg(test)]
@@ -241,6 +149,7 @@ mod tests {
     use super::*;
 
     use datafusion::arrow::array::{Int32Builder, ListBuilder};
+    use datafusion::arrow::datatypes::Int32Type;
 
     /// Build a list array where each entry is one row. `Some(vec![])` is an empty
     /// (non-null) list, `Some(vec![1,2,3])` is `[1,2,3]`, and `None` is a NULL
