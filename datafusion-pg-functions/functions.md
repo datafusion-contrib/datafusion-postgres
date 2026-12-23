@@ -72,7 +72,7 @@ implementation strategy in DataFusion.
 | [Text Search](#functions-textsearch) | 28 | 1 | 0 | 0 | 0 | 0 | 0+0 | 27 |
 | [UUID](#functions-uuid) | 5 | 0 | 0 | 1 | 4 | 0 | 0+0 | 0 |
 | [XML](#functions-xml) | 33 | 0 | 0 | 0 | 0 | 0 | 0+0 | 33 |
-| [JSON](#functions-json) | 67 | 1 | 0 | 0 | 0 | 0 | 0+4 | 66 |
+| [JSON](#functions-json) | 67 | 1 | 13 | 0 | 0 | 0 | 0+0 | 53 |
 | [Sequence Manipulation](#functions-sequence) | 4 | 0 | 0 | 0 | 0 | 0 | 0+0 | 4 |
 | [Array](#functions-array) | 23 | 16 | 2 | 0 | 5 | 0 | 0+0 | 0 |
 | [Range/Multirange](#functions-range) | 10 | 2 | 0 | 0 | 0 | 0 | 0+0 | 8 |
@@ -85,7 +85,7 @@ implementation strategy in DataFusion.
 | [System Administration](#functions-admin) | 105 | 0 | 2 | 0 | 5 | 0 | 0+0 | 98 |
 | [Trigger](#functions-trigger) | 3 | 0 | 0 | 0 | 0 | 0 | 0+0 | 3 |
 | [Event Trigger](#functions-event-triggers) | 5 | 0 | 0 | 0 | 0 | 0 | 0+0 | 5 |
-| **TOTAL** | **768** | **198** | **58** | **4** | **67** | **65** | **21** | **371** |
+| **TOTAL** | **768** | **198** | **71** | **4** | **67** | **65** | **17** | **358** |
 
 ---
 
@@ -570,14 +570,14 @@ implementation strategy in DataFusion.
 | `json_array` | fn | ❌ | P4 | 0 | — | Blocked: no JSON type. |
 | `json_array_elements` | fn | ❌ | P4 | 1 | key value pairs of a json object | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_array_elements_text` | fn | ❌ | P4 | 1 | elements of json array | Blocked: no JSON/JSONB type in DataFusion. |
-| `json_array_length` | fn | ❌ | P4 | 1 | length of json array | Blocked: no JSON/JSONB type in DataFusion. |
+| `json_array_length` | fn | 🔧 | — | 1 | length of json array |  |
 | `json_build_array` | fn | ❌ | P4 | 2 | build a json array from any inputs | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_build_object` | fn | ❌ | P4 | 2 | build a json object from pairwise key/value inputs | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_each` | fn | ❌ | P4 | 1 | key value pairs of a json object | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_each_text` | fn | ❌ | P4 | 1 | key value pairs of a json object | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_exists` | fn | ❌ | P4 | 0 | — | Blocked: no JSON/JSONB type in DataFusion. |
-| `json_extract_path` | both | ❌ | P4 | 1 | get value from json with path elements | Blocked: no JSON/JSONB type in DataFusion. |
-| `json_extract_path_text` | both | ❌ | P4 | 1 | get value from json as text with path elements | Blocked: no JSON/JSONB type in DataFusion. |
+| `json_extract_path` | both | 🔧 | — | 1 | get value from json with path elements |  |
+| `json_extract_path_text` | both | 🔧 | — | 1 | get value from json as text with path elements |  |
 | `json_object` | fn | ❌ | P4 | 2 | map text arrays of keys and values to json object |  |
 | `json_object_agg` | fn | ❌ | P4 | 1 | aggregate input into a json object | Blocked: no JSON type. |
 | `json_object_keys` | fn | ❌ | P4 | 1 | get json object keys | Blocked: no JSON/JSONB type in DataFusion. |
@@ -586,22 +586,22 @@ implementation strategy in DataFusion.
 | `json_query` | fn | ❌ | P4 | 0 | — | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_scalar` | fn | ❌ | P4 | 0 | — | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_serialize` | fn | ❌ | P4 | 0 | — | Blocked: no JSON/JSONB type in DataFusion. |
-| `json_strip_nulls` | fn | ❌ | P4 | 1 | remove object fields with null values from json | Blocked: no JSON/JSONB type in DataFusion. |
+| `json_strip_nulls` | fn | 🔧 | — | 1 | remove object fields with null values from json |  |
 | `json_table` | fn | ❌ | P4 | 0 | — | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_to_record` | fn | ❌ | P4 | 1 | get record fields from a json object | Blocked: no JSON/JSONB type in DataFusion. |
 | `json_to_recordset` | fn | ❌ | P4 | 1 | get set of records with fields from a json array of objects | Blocked: no JSON/JSONB type in DataFusion. |
-| `json_typeof` | fn | ❌ | P4 | 1 | get the type of a json value | Blocked: no JSON/JSONB type in DataFusion. |
+| `json_typeof` | fn | 🔧 | — | 1 | get the type of a json value |  |
 | `json_value` | fn | ❌ | P4 | 0 | — | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_agg` | fn | ❌ | P4 | 1 | aggregate input into jsonb | Blocked: no JSON type. |
 | `jsonb_array_elements` | fn | ❌ | P4 | 1 | elements of a jsonb array | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_array_elements_text` | fn | ❌ | P4 | 1 | elements of jsonb array | Blocked: no JSON/JSONB type in DataFusion. |
-| `jsonb_array_length` | fn | ❌ | P4 | 1 | length of jsonb array | Blocked: no JSON/JSONB type in DataFusion. |
+| `jsonb_array_length` | fn | 🔧 | — | 1 | length of jsonb array |  |
 | `jsonb_build_array` | fn | ❌ | P4 | 2 | build a jsonb array from any inputs | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_build_object` | fn | ❌ | P4 | 2 | build a jsonb object from pairwise key/value inputs | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_each` | fn | ❌ | P4 | 1 | key value pairs of a jsonb object | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_each_text` | fn | ❌ | P4 | 1 | key value pairs of a jsonb object | Blocked: no JSON/JSONB type in DataFusion. |
-| `jsonb_extract_path` | both | ❌ | P4 | 1 | get value from jsonb with path elements | Blocked: no JSON/JSONB type in DataFusion. |
-| `jsonb_extract_path_text` | both | ❌ | P4 | 1 | get value from jsonb as text with path elements | Blocked: no JSON/JSONB type in DataFusion. |
+| `jsonb_extract_path` | both | 🔧 | — | 1 | get value from jsonb with path elements |  |
+| `jsonb_extract_path_text` | both | 🔧 | — | 1 | get value from jsonb as text with path elements |  |
 | `jsonb_insert` | fn | ❌ | P4 | 1 | Insert value into a jsonb | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_object` | fn | ❌ | P4 | 2 | map text array of key value pairs to jsonb object | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_object_agg` | fn | ❌ | P4 | 1 | aggregate inputs into jsonb object |  |
@@ -619,16 +619,16 @@ implementation strategy in DataFusion.
 | `jsonb_populate_record` | fn | ❌ | P4 | 1 | get record fields from a jsonb object | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_populate_record_valid` | fn | ❌ | P4 | 1 | test get record fields from a jsonb object | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_populate_recordset` | fn | ❌ | P4 | 1 | get set of records with fields from a jsonb array of objects | Blocked: no JSON/JSONB type in DataFusion. |
-| `jsonb_pretty` | fn | ❌ | P4 | 1 | Indented text from jsonb | Blocked: no JSON/JSONB type in DataFusion. |
+| `jsonb_pretty` | fn | 🔧 | — | 1 | Indented text from jsonb |  |
 | `jsonb_set` | fn | ❌ | P4 | 1 | Set part of a jsonb | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_set_lax` | fn | ❌ | P4 | 1 | Set part of a jsonb, handle NULL value | Blocked: no JSON/JSONB type in DataFusion. |
-| `jsonb_strip_nulls` | fn | ❌ | P4 | 1 | remove object fields with null values from jsonb | Blocked: no JSON/JSONB type in DataFusion. |
+| `jsonb_strip_nulls` | fn | 🔧 | — | 1 | remove object fields with null values from jsonb |  |
 | `jsonb_to_record` | fn | ❌ | P4 | 1 | get record fields from a jsonb object | Blocked: no JSON/JSONB type in DataFusion. |
 | `jsonb_to_recordset` | fn | ❌ | P4 | 1 | get set of records with fields from a jsonb array of objects | Blocked: no JSON/JSONB type in DataFusion. |
-| `jsonb_typeof` | fn | ❌ | P4 | 1 | get the type of a jsonb value | Blocked: no JSON/JSONB type in DataFusion. |
+| `jsonb_typeof` | fn | 🔧 | — | 1 | get the type of a jsonb value |  |
 | `row_to_json` | fn | ❌ | P4 | 2 | map row to json with optional pretty printing | Blocked: no JSON/JSONB type in DataFusion. |
-| `to_json` | fn | ❌ | P4 | 1 | map input to json | Blocked: no JSON type. |
-| `to_jsonb` | fn | ❌ | P4 | 1 | map input to jsonb | Blocked: no JSON type. |
+| `to_json` | fn | 🔧 | — | 1 | map input to json |  |
+| `to_jsonb` | fn | 🔧 | — | 1 | map input to jsonb |  |
 | `to_timestamp` | fn | ✅ | — | 2 | convert text to timestamp with time zone | Native DataFusion |
 
 ## Sequence Manipulation Functions
