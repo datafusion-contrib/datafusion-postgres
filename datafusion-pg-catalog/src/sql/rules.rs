@@ -16,6 +16,7 @@ use datafusion::sql::sqlparser::ast::FunctionArg;
 use datafusion::sql::sqlparser::ast::FunctionArgExpr;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
+use datafusion::sql::sqlparser::ast::GroupByExpr;
 use datafusion::sql::sqlparser::ast::Ident;
 use datafusion::sql::sqlparser::ast::LimitClause;
 use datafusion::sql::sqlparser::ast::ObjectName;
@@ -1113,78 +1114,423 @@ impl SqlStatementRewriteRule for RewriteRegCastToSubquery {
 
 /// A processor to replace unsupported subquery from projection with NULL.
 ///
-/// It will also add `LIMIT 1` to supported subquery to ensure it returns scalar
-/// value.
+/// DataFusion plans a scalar subquery in a projection in two cases:
+///
+/// * it references no column of the outer query; it then gets a `LIMIT 1` so
+///   that it returns a scalar value, and
+/// * it is correlated, but a plain aggregated `SELECT` whose outer references
+///   all sit in top-level `WHERE` conjuncts of the form
+///   `inner_col = outer_col`, which DataFusion decorrelates into a left join.
+///   It is kept untouched: a `LIMIT` would defeat the decorrelation.
+///
+/// Any other correlated subquery cannot be planned. Rather than fail the whole
+/// statement -- psql, pgAdmin and friends issue such projections while
+/// introspecting the catalog -- it is replaced with `NULL`.
 #[derive(Debug)]
 pub struct RemoveSubqueryFromProjection;
 
 struct RemoveSubqueryFromProjectionVisitor;
 
 impl RemoveSubqueryFromProjectionVisitor {
-    fn has_correlation(&self, query: &Query) -> bool {
-        if let SetExpr::Select(select) = &*query.body {
-            let table_aliases: HashSet<String> = select
-                .from
-                .iter()
-                .flat_map(|twj| {
-                    let mut aliases = HashSet::new();
-                    Self::collect_table_aliases_from_table_factor(&twj.relation, &mut aliases);
-                    for join in &twj.joins {
-                        Self::collect_table_aliases_from_table_factor(&join.relation, &mut aliases);
-                    }
-                    aliases
-                })
-                .collect();
-
-            let mut has_correlation = false;
-            let mut visitor = CorrelationCheckVisitor(&mut has_correlation, &table_aliases);
-            let _ = datafusion::logical_expr::sqlparser::ast::Visit::visit(query, &mut visitor);
-            has_correlation
-        } else {
-            false
-        }
-    }
-
-    fn has_limit(&self, query: &Query) -> bool {
-        query.limit_clause.is_some() || query.fetch.is_some()
-    }
-
-    fn collect_table_aliases_from_table_factor(
-        table_factor: &TableFactor,
-        aliases: &mut HashSet<String>,
-    ) {
-        if let TableFactor::Table {
-            alias: Some(alias), ..
-        } = table_factor
-        {
-            aliases.insert(alias.name.value.clone());
+    fn action(&self, subquery: &Query) -> SubqueryAction {
+        match classify_subquery(subquery) {
+            SubqueryKind::Uncorrelated => {
+                if subquery.limit_clause.is_some() || subquery.fetch.is_some() {
+                    SubqueryAction::Keep
+                } else {
+                    SubqueryAction::AddLimit
+                }
+            }
+            SubqueryKind::PlannableCorrelated => SubqueryAction::Keep,
+            SubqueryKind::Unsupported => SubqueryAction::ReplaceWithNull,
         }
     }
 }
 
-struct CorrelationCheckVisitor<'a>(&'a mut bool, &'a HashSet<String>);
+#[derive(Debug, PartialEq, Eq)]
+enum SubqueryAction {
+    /// Keep untouched.
+    Keep,
+    /// Keep, appending `LIMIT 1` so that it returns a scalar value.
+    AddLimit,
+    /// Replace with `NULL`.
+    ReplaceWithNull,
+}
 
-impl Visitor for CorrelationCheckVisitor<'_> {
+#[derive(Debug, PartialEq, Eq)]
+enum SubqueryKind {
+    /// No column reference resolves outside the subquery.
+    Uncorrelated,
+    /// Correlated, but of the shape DataFusion decorrelates.
+    PlannableCorrelated,
+    /// Correlated in a way DataFusion cannot plan.
+    Unsupported,
+}
+
+fn classify_subquery(query: &Query) -> SubqueryKind {
+    let outer_refs = count_outer_refs(query);
+    if outer_refs == 0 {
+        return SubqueryKind::Uncorrelated;
+    }
+
+    let Some(select) = plain_select(query) else {
+        return SubqueryKind::Unsupported;
+    };
+    // Every outer reference has to be the outer side of a top-level
+    // `inner_col = outer_col` conjunct, and each such conjunct holds exactly
+    // one. The conjuncts sit at the subquery's own level, so only the
+    // subquery's own row sources are in scope there.
+    let scope = select_qualifiers(select);
+    let eq_join_conjuncts = and_conjuncts(select.selection.as_ref())
+        .into_iter()
+        .filter(|conjunct| is_eq_join_conjunct(conjunct, std::slice::from_ref(&scope)))
+        .count();
+    if eq_join_conjuncts != outer_refs || !has_aggregate(select) {
+        return SubqueryKind::Unsupported;
+    }
+    SubqueryKind::PlannableCorrelated
+}
+
+/// The subquery is a single plain `SELECT`: no CTE, set operation, ordering,
+/// limit, grouping, `HAVING`, `DISTINCT`, ... -- the only shape DataFusion
+/// decorrelates.
+fn plain_select(query: &Query) -> Option<&Select> {
+    let Query {
+        with: None,
+        body,
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks,
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators,
+        ..
+    } = query
+    else {
+        return None;
+    };
+    if !locks.is_empty() || !pipe_operators.is_empty() {
+        return None;
+    }
+    let SetExpr::Select(select) = body.as_ref() else {
+        return None;
+    };
+    let select = &**select;
+    let Select {
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        into: None,
+        lateral_views,
+        prewhere: None,
+        connect_by,
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having: None,
+        qualify: None,
+        value_table_mode: None,
+        exclude: None,
+        group_by,
+        ..
+    } = select
+    else {
+        return None;
+    };
+    if !lateral_views.is_empty()
+        || !connect_by.is_empty()
+        || !cluster_by.is_empty()
+        || !distribute_by.is_empty()
+        || !sort_by.is_empty()
+    {
+        return None;
+    }
+    match group_by {
+        GroupByExpr::Expressions(exprs, _) if exprs.is_empty() => Some(select),
+        _ => None,
+    }
+}
+
+/// The `SELECT` list contains a call to an aggregate function -- not a window
+/// function, and not one inside a nested subquery, which aggregates that
+/// subquery instead.
+fn has_aggregate(select: &Select) -> bool {
+    let mut finder = AggregateFinder::default();
+    let _ = datafusion::sql::sqlparser::ast::Visit::visit(select, &mut finder);
+    finder.found
+}
+
+#[derive(Default)]
+struct AggregateFinder {
+    /// The number of queries we are inside, below `select` itself.
+    nested_queries: usize,
+    found: bool,
+}
+
+impl Visitor for AggregateFinder {
     type Break = ();
 
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.nested_queries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.nested_queries -= 1;
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        match expr {
-            Expr::Value(ValueWithSpan {
-                value: Value::Placeholder(_placeholder),
-                ..
-            }) => {
-                *self.0 = true;
-            }
-            Expr::CompoundIdentifier(idents) if !idents.is_empty() => {
-                let table_name = &idents[0].value;
-                if !self.1.contains(table_name) {
-                    *self.0 = true;
-                }
-            }
-            _ => {}
+        if self.nested_queries == 0
+            && let Expr::Function(func) = expr
+            && func.over.is_none()
+            && is_aggregate_name(&func.name)
+        {
+            self.found = true;
         }
         ControlFlow::Continue(())
     }
+}
+
+/// The aggregate functions DataFusion ships with.
+const AGGREGATE_FUNCTIONS: &[&str] = &[
+    "any_value",
+    "approx_distinct",
+    "approx_median",
+    "approx_percentile_cont",
+    "approx_percentile_cont_with_weight",
+    "array_agg",
+    "avg",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bool_and",
+    "bool_or",
+    "corr",
+    "count",
+    "covar_pop",
+    "covar_samp",
+    "first_value",
+    "grouping",
+    "last_value",
+    "max",
+    "median",
+    "min",
+    "nth_value",
+    "percentile_cont",
+    "regr_avgx",
+    "regr_avgy",
+    "regr_count",
+    "regr_intercept",
+    "regr_r2",
+    "regr_slope",
+    "regr_sxx",
+    "regr_sxy",
+    "regr_syy",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "string_agg",
+    "sum",
+    "var",
+    "var_pop",
+    "var_samp",
+];
+
+fn is_aggregate_name(name: &ObjectName) -> bool {
+    match name.0.last() {
+        Some(ObjectNamePart::Identifier(ident)) => {
+            AGGREGATE_FUNCTIONS.contains(&normalize_ident(ident).as_str())
+        }
+        _ => false,
+    }
+}
+
+/// Counts the column references in `query` whose qualifier does not resolve
+/// to a row source of any query enclosing the reference *within* `query` --
+/// that is, references to the outer query. Parameters (`$1`) are not column
+/// references.
+fn count_outer_refs(query: &Query) -> usize {
+    let mut visitor = CorrelationVisitor::default();
+    let _ = datafusion::sql::sqlparser::ast::Visit::visit(query, &mut visitor);
+    visitor.outer_refs
+}
+
+#[derive(Default)]
+struct CorrelationVisitor {
+    /// The qualifiers visible at the current position, outermost scope first.
+    scopes: Vec<HashSet<String>>,
+    outer_refs: usize,
+}
+
+impl Visitor for CorrelationVisitor {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        // CTE names qualify throughout the query they are declared in.
+        let mut scope = HashSet::new();
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                scope.insert(normalize_ident(&cte.alias.name));
+            }
+        }
+        self.scopes.push(scope);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        self.scopes.push(select_qualifiers(select));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::CompoundIdentifier(idents) = expr
+            && !idents.is_empty()
+            && is_outer_ref(idents, &self.scopes)
+        {
+            self.outer_refs += 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether `idents` (`qualifier.column`, or `schema.table.column` for an
+/// unaliased table) is qualified by a name visible in no active scope.
+fn is_outer_ref(idents: &[Ident], scopes: &[HashSet<String>]) -> bool {
+    let visible = |ident: &Ident| {
+        let name = normalize_ident(ident);
+        scopes.iter().any(|scope| scope.contains(&name))
+    };
+    !visible(&idents[0]) && !(idents.len() >= 3 && visible(&idents[1]))
+}
+
+/// Postgres folds unquoted identifiers to lower case; quoted ones are exact.
+fn normalize_ident(ident: &Ident) -> String {
+    if ident.quote_style.is_none() {
+        ident.value.to_lowercase()
+    } else {
+        ident.value.clone()
+    }
+}
+
+/// Every name a column of `select`'s row sources can be qualified by.
+fn select_qualifiers(select: &Select) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for source in &select.from {
+        collect_qualifiers(&source.relation, &mut names);
+        for join in &source.joins {
+            collect_qualifiers(&join.relation, &mut names);
+        }
+    }
+    names
+}
+
+/// The name a row source is qualified by in a column reference: its alias, or
+/// for a bare table or table function the bare name (`FROM pg_class` is
+/// qualified as `pg_class.oid`).
+fn collect_qualifiers(factor: &TableFactor, names: &mut HashSet<String>) {
+    match factor {
+        TableFactor::Table {
+            alias: Some(alias), ..
+        } => {
+            names.insert(normalize_ident(&alias.name));
+        }
+        TableFactor::Table {
+            name, alias: None, ..
+        } => {
+            if let Some(ObjectNamePart::Identifier(ident)) = name.0.last() {
+                names.insert(normalize_ident(ident));
+            }
+        }
+        TableFactor::Derived {
+            alias: Some(alias), ..
+        }
+        | TableFactor::TableFunction {
+            alias: Some(alias), ..
+        }
+        | TableFactor::Function {
+            alias: Some(alias), ..
+        }
+        | TableFactor::UNNEST {
+            alias: Some(alias), ..
+        }
+        | TableFactor::NestedJoin {
+            alias: Some(alias), ..
+        } => {
+            names.insert(normalize_ident(&alias.name));
+        }
+        // A parenthesised join without an alias: its members qualify directly.
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias: None,
+        } => {
+            collect_qualifiers(&table_with_joins.relation, names);
+            for join in &table_with_joins.joins {
+                collect_qualifiers(&join.relation, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The top-level `AND` conjuncts of a `WHERE` clause.
+fn and_conjuncts(selection: Option<&Expr>) -> Vec<&Expr> {
+    let Some(expr) = selection else {
+        return Vec::new();
+    };
+    match unwrap_nested(expr) {
+        Expr::BinaryOp {
+            op: BinaryOperator::And,
+            left,
+            right,
+        } => {
+            let mut conjuncts = and_conjuncts(Some(left));
+            conjuncts.extend(and_conjuncts(Some(right)));
+            conjuncts
+        }
+        expr => vec![expr],
+    }
+}
+
+fn unwrap_nested(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// `inner_col = outer_col`, in either order: the one correlated predicate
+/// shape DataFusion's decorrelation accepts.
+fn is_eq_join_conjunct(expr: &Expr, scopes: &[HashSet<String>]) -> bool {
+    let Expr::BinaryOp {
+        op: BinaryOperator::Eq,
+        left,
+        right,
+    } = unwrap_nested(expr)
+    else {
+        return false;
+    };
+    let is_column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+    if !(is_column(unwrap_nested(left)) && is_column(unwrap_nested(right))) {
+        return false;
+    }
+    let is_outer = |expr: &Expr| {
+        matches!(unwrap_nested(expr), Expr::CompoundIdentifier(idents)
+            if !idents.is_empty() && is_outer_ref(idents, scopes))
+    };
+    is_outer(left) ^ is_outer(right)
 }
 
 impl VisitorMut for RemoveSubqueryFromProjectionVisitor {
@@ -1193,38 +1539,27 @@ impl VisitorMut for RemoveSubqueryFromProjectionVisitor {
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         if let SetExpr::Select(select) = query.body.as_mut() {
             for projection in &mut select.projection {
-                match projection {
-                    SelectItem::UnnamedExpr(expr) => {
-                        if let Expr::Subquery(subquery) = expr {
-                            if self.has_correlation(subquery) {
-                                *expr = Expr::Value(Value::Null.with_empty_span());
-                            } else if !self.has_limit(subquery) {
-                                subquery.limit_clause = Some(LimitClause::LimitOffset {
-                                    limit: Some(Expr::Value(
-                                        Value::Number("1".to_string(), false).with_empty_span(),
-                                    )),
-                                    offset: None,
-                                    limit_by: vec![],
-                                });
-                            }
-                        }
+                let expr = match projection {
+                    SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                    _ => continue,
+                };
+                let Expr::Subquery(subquery) = expr else {
+                    continue;
+                };
+                match self.action(subquery) {
+                    SubqueryAction::Keep => {}
+                    SubqueryAction::AddLimit => {
+                        subquery.limit_clause = Some(LimitClause::LimitOffset {
+                            limit: Some(Expr::Value(
+                                Value::Number("1".to_string(), false).with_empty_span(),
+                            )),
+                            offset: None,
+                            limit_by: vec![],
+                        });
                     }
-                    SelectItem::ExprWithAlias { expr, .. } => {
-                        if let Expr::Subquery(subquery) = expr {
-                            if self.has_correlation(subquery) {
-                                *expr = Expr::Value(Value::Null.with_empty_span());
-                            } else if !self.has_limit(subquery) {
-                                subquery.limit_clause = Some(LimitClause::LimitOffset {
-                                    limit: Some(Expr::Value(
-                                        Value::Number("1".to_string(), false).with_empty_span(),
-                                    )),
-                                    offset: None,
-                                    limit_by: vec![],
-                                });
-                            }
-                        }
+                    SubqueryAction::ReplaceWithNull => {
+                        *expr = Expr::Value(Value::Null.with_empty_span());
                     }
-                    _ => {}
                 }
             }
         }
@@ -1657,16 +1992,125 @@ mod tests {
         );
     }
 
+    // A correlated aggregate over equality conjuncts is the shape DataFusion
+    // decorrelates into a left join, so it is kept -- and must NOT get a
+    // `LIMIT 1`, which defeats the decorrelation.
     #[test]
-    fn test_remove_correlated_subquery() {
+    fn test_keep_plannable_correlated_subquery() {
         let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
             vec![Arc::new(RemoveSubqueryFromProjection)];
 
+        // Several equality conjuncts, an inner join on a second table, and
+        // an unaliased outer table qualified by its bare name.
+        for sql in [
+            "SELECT a.attname, (SELECT COUNT(*) FROM pg_catalog.pg_attribute WHERE attrelid = a.oid) AS count FROM pg_catalog.pg_attribute a",
+            "SELECT c.relname, (SELECT max(i.indkey) FROM pg_catalog.pg_index i, pg_catalog.pg_class t WHERE t.oid = i.indrelid AND i.indrelid = c.oid AND i.indnatts = 1) AS x FROM pg_catalog.pg_class c",
+            "SELECT relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = pg_class.oid) AS n FROM pg_catalog.pg_class",
+            // correlation through a derived table's alias
+            "SELECT c.relname, (SELECT count(*) FROM (SELECT attrelid FROM pg_catalog.pg_attribute) x WHERE x.attrelid = c.oid) AS n FROM pg_catalog.pg_class c",
+            // unaliased inner table qualified by bare and schema-qualified names
+            "SELECT c.relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE pg_attribute.attrelid = c.oid) AS n FROM pg_catalog.pg_class c",
+            "SELECT c.relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE pg_catalog.pg_attribute.attrelid = c.oid) AS n FROM pg_catalog.pg_class c",
+            // a schema-qualified aggregate name, and a bound parameter that
+            // is not a correlation
+            "SELECT c.relname, (SELECT pg_catalog.count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid AND attnum > $1) AS n FROM pg_catalog.pg_class c",
+            // an unqualified inner column on the other side of the equality
+            "SELECT c.relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid AND attnotnull) AS n FROM pg_catalog.pg_class c",
+        ] {
+            assert_rewrite!(&rules, sql, sql);
+        }
+    }
+
+    // Correlated in a way DataFusion cannot plan: replaced with NULL rather
+    // than failing the statement.
+    #[test]
+    fn test_remove_unplannable_correlated_subquery() {
+        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
+            vec![Arc::new(RemoveSubqueryFromProjection)];
+
+        // Not aggregated (the psql `\d` and issue #489 shapes).
         assert_rewrite!(
             &rules,
-            "SELECT a.attname, (SELECT COUNT(*) FROM pg_catalog.pg_attribute WHERE attrelid = a.oid) AS count FROM pg_catalog.pg_attribute a",
-            "SELECT a.attname, NULL AS count FROM pg_catalog.pg_attribute a"
+            "SELECT t.typname, (SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE n.oid = t.typnamespace) AS nsp FROM pg_catalog.pg_type t",
+            "SELECT t.typname, NULL AS nsp FROM pg_catalog.pg_type t"
         );
+        assert_rewrite!(
+            &rules,
+            "SELECT a.attname, (SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = a.attrelid) AS first FROM pg_catalog.pg_attribute a",
+            "SELECT a.attname, NULL AS first FROM pg_catalog.pg_attribute a"
+        );
+
+        // Aggregated, but the correlation is not a top-level equality conjunct.
+        let alias = "SELECT c.relname, ";
+        for (projection, nsp) in [
+            // a second, non-equality correlated conjunct
+            (
+                "(SELECT count(*) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = c.oid AND c.atthasdef) AS n",
+                "NULL AS n",
+            ),
+            // correlated through OR
+            (
+                "(SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid OR attrelid = 0) AS n",
+                "NULL AS n",
+            ),
+            // a non-equality operator
+            (
+                "(SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid <> c.oid) AS n",
+                "NULL AS n",
+            ),
+            // outer references on both sides
+            (
+                "(SELECT count(*) FROM pg_catalog.pg_attribute WHERE c.oid = c.oid) AS n",
+                "NULL AS n",
+            ),
+            // the outer reference inside an expression
+            (
+                "(SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid + 1) AS n",
+                "NULL AS n",
+            ),
+            // correlated in FILTER rather than WHERE
+            (
+                "(SELECT count(*) FILTER (WHERE attrelid = c.oid) FROM pg_catalog.pg_attribute) AS n",
+                "NULL AS n",
+            ),
+            // correlated in the select list
+            (
+                "(SELECT c.relname || count(*) FROM pg_catalog.pg_attribute) AS n",
+                "NULL AS n",
+            ),
+            // the aggregate is in a nested subquery, not this one
+            (
+                "(SELECT (SELECT count(*) FROM pg_catalog.pg_attribute x WHERE x.attrelid = c.oid) FROM pg_catalog.pg_type) AS n",
+                "NULL AS n",
+            ),
+            // a window function is not an aggregate
+            (
+                "(SELECT count(*) OVER () FROM pg_catalog.pg_attribute WHERE attrelid = c.oid) AS n",
+                "NULL AS n",
+            ),
+            // an unknown function is not assumed to be an aggregate
+            (
+                "(SELECT some_udf(attname) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid) AS n",
+                "NULL AS n",
+            ),
+        ] {
+            let sql = format!("{alias}{projection} FROM pg_catalog.pg_class c");
+            let expected = format!("{alias}{nsp} FROM pg_catalog.pg_class c");
+            assert_rewrite!(&rules, sql.as_str(), expected.as_str());
+        }
+
+        // Aggregated over equality conjuncts, but with a clause DataFusion's
+        // decorrelation does not accept.
+        for sql in [
+            "SELECT c.relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid GROUP BY attnotnull) AS n FROM pg_catalog.pg_class c",
+            "SELECT c.relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid ORDER BY 1) AS n FROM pg_catalog.pg_class c",
+            "SELECT c.relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid LIMIT 1) AS n FROM pg_catalog.pg_class c",
+            "SELECT c.relname, (SELECT DISTINCT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid) AS n FROM pg_catalog.pg_class c",
+            "SELECT c.relname, (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid UNION ALL SELECT 0) AS n FROM pg_catalog.pg_class c",
+        ] {
+            let expected = format!("{alias}NULL AS n FROM pg_catalog.pg_class c");
+            assert_rewrite!(&rules, sql, expected.as_str());
+        }
     }
 
     #[test]
@@ -1696,6 +2140,93 @@ mod tests {
             &rules,
             "SELECT (SELECT 'value') AS str_val",
             "SELECT (SELECT 'value' LIMIT 1) AS str_val"
+        );
+    }
+
+    // References that resolve inside the subquery are not correlations. The
+    // old check only knew about explicitly aliased plain tables, so every one
+    // of these was replaced with NULL (issue #489).
+    #[test]
+    fn test_uncorrelated_subquery_scope_resolution() {
+        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
+            vec![Arc::new(RemoveSubqueryFromProjection)];
+
+        for (sql, expected) in [
+            // Issue #489: a VALUES row source with a column alias
+            (
+                "SELECT (SELECT max(w.y) FROM (VALUES (1), (5)) AS w(y)) AS top",
+                "SELECT (SELECT max(w.y) FROM (VALUES (1), (5)) AS w (y) LIMIT 1) AS top",
+            ),
+            // Issue #489: a bound parameter is not an outer reference
+            (
+                "SELECT (SELECT c.relname FROM pg_catalog.pg_class c WHERE c.oid = $1) AS rel",
+                "SELECT (SELECT c.relname FROM pg_catalog.pg_class c WHERE c.oid = $1 LIMIT 1) AS rel",
+            ),
+            // a derived table's alias
+            (
+                "SELECT (SELECT max(w.y) FROM (SELECT 1 AS y UNION ALL SELECT 5) AS w) AS top",
+                "SELECT (SELECT max(w.y) FROM (SELECT 1 AS y UNION ALL SELECT 5) AS w LIMIT 1) AS top",
+            ),
+            // a reference inside a derived table to that query's own alias
+            (
+                "SELECT (SELECT count(*) FROM (SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relkind = 'r') AS d) AS n",
+                "SELECT (SELECT count(*) FROM (SELECT c.oid FROM pg_catalog.pg_class c WHERE c.relkind = 'r') AS d LIMIT 1) AS n",
+            ),
+            // a nested subquery's own FROM alias
+            (
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_type t WHERE t.oid IN (SELECT c.reltype FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid)) AS n",
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_type t WHERE t.oid IN (SELECT c.reltype FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid) LIMIT 1) AS n",
+            ),
+            // UNION operands have their own scopes
+            (
+                "SELECT (SELECT count(*) FROM (SELECT a.oid FROM pg_catalog.pg_class a UNION ALL SELECT b.oid FROM pg_catalog.pg_attribute b) AS u) AS n",
+                "SELECT (SELECT count(*) FROM (SELECT a.oid FROM pg_catalog.pg_class a UNION ALL SELECT b.oid FROM pg_catalog.pg_attribute b) AS u LIMIT 1) AS n",
+            ),
+            // an unaliased table is qualified by its bare name, and a
+            // schema-qualified column by the table name in the middle
+            (
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_attribute WHERE pg_attribute.attrelid = 1) AS n",
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_attribute WHERE pg_attribute.attrelid = 1 LIMIT 1) AS n",
+            ),
+            (
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_attribute WHERE pg_catalog.pg_attribute.attrelid = 1) AS n",
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_attribute WHERE pg_catalog.pg_attribute.attrelid = 1 LIMIT 1) AS n",
+            ),
+            // a table function's alias, and an unaliased one by its name
+            (
+                "SELECT (SELECT count(*) FROM generate_series(1, 3) g WHERE g > 1) AS n",
+                "SELECT (SELECT count(*) FROM generate_series(1, 3) g WHERE g > 1 LIMIT 1) AS n",
+            ),
+            (
+                "SELECT (SELECT count(*) FROM generate_series(1, 3) WHERE generate_series > 1) AS n",
+                "SELECT (SELECT count(*) FROM generate_series(1, 3) WHERE generate_series > 1 LIMIT 1) AS n",
+            ),
+            // a CTE name qualifies throughout its query
+            (
+                "SELECT (WITH x AS (SELECT oid FROM pg_catalog.pg_class) SELECT count(*) FROM x WHERE x.oid = 1) AS n",
+                "SELECT (WITH x AS (SELECT oid FROM pg_catalog.pg_class) SELECT count(*) FROM x WHERE x.oid = 1 LIMIT 1) AS n",
+            ),
+            // an inner alias shadows an outer one of the same name
+            (
+                "SELECT c.oid, (SELECT count(*) FROM pg_catalog.pg_namespace c WHERE c.oid = 1) AS n FROM pg_catalog.pg_class c",
+                "SELECT c.oid, (SELECT count(*) FROM pg_catalog.pg_namespace c WHERE c.oid = 1 LIMIT 1) AS n FROM pg_catalog.pg_class c",
+            ),
+        ] {
+            assert_rewrite!(&rules, sql, expected);
+        }
+
+        // ... while a reference that resolves nowhere inside the subquery
+        // still does make it correlated, however deeply it is buried.
+        assert_rewrite!(
+            &rules,
+            "SELECT a.attname, (SELECT attname FROM pg_catalog.pg_type t WHERE t.oid IN (SELECT c.reltype FROM pg_catalog.pg_class c WHERE c.oid = a.attrelid)) AS n FROM pg_catalog.pg_attribute a",
+            "SELECT a.attname, NULL AS n FROM pg_catalog.pg_attribute a"
+        );
+        // Unquoted identifiers fold to lower case, as in Postgres.
+        assert_rewrite!(
+            &rules,
+            "SELECT C.relname, (SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = c.oid) AS n FROM pg_catalog.pg_class C",
+            "SELECT C.relname, NULL AS n FROM pg_catalog.pg_class C"
         );
     }
 
