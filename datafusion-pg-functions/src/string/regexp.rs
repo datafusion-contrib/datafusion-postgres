@@ -20,15 +20,16 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, ListBuilder, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion::functions::utils::make_scalar_function;
 use datafusion::logical_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 use regex::Regex;
 
-use super::{scalar_i64, scalar_str, simple_udf, string_values};
+use super::{scalar_i64, scalar_str, simple_udf};
 use crate::coercion::{int64_arg, string_arg};
+use crate::util::with_string_array;
 
 /// Build a `Regex` from a pattern string and optional Postgres flag letters.
 ///
@@ -103,13 +104,15 @@ fn regexp_substr(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     let re = build_regex(pattern, flags)?;
     make_scalar_function(
         |arrays: &[ArrayRef]| {
-            let mut out = StringBuilder::with_capacity(arrays[0].len(), 0);
-            for text in string_values(&arrays[0])? {
-                out.append_option(
-                    text.and_then(|t| regexp_substr_with_regex(t, &re, start, n, subexpr)),
-                );
-            }
-            Ok(Arc::new(out.finish()) as ArrayRef)
+            with_string_array!(arrays[0], |arr| {
+                let mut out = StringBuilder::with_capacity(arrays[0].len(), 0);
+                for text in arr.iter() {
+                    out.append_option(
+                        text.and_then(|t| regexp_substr_with_regex(t, &re, start, n, subexpr)),
+                    );
+                }
+                Ok(Arc::new(out.finish()) as ArrayRef)
+            })
         },
         vec![],
     )(&args[..1])
@@ -168,21 +171,23 @@ fn regexp_split_to_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     let re = build_regex(pattern, flags)?;
     make_scalar_function(
         |arrays: &[ArrayRef]| {
-            let mut list = ListBuilder::with_capacity(
-                StringBuilder::with_capacity(arrays[0].len(), 0),
-                arrays[0].len(),
-            );
-            for text in string_values(&arrays[0])? {
-                let Some(text) = text else {
-                    list.append_null();
-                    continue;
-                };
-                for part in re.split(text) {
-                    list.values().append_value(part);
+            with_string_array!(arrays[0], |arr| {
+                let mut list = ListBuilder::with_capacity(
+                    StringBuilder::with_capacity(arrays[0].len(), 0),
+                    arrays[0].len(),
+                );
+                for text in arr.iter() {
+                    let Some(text) = text else {
+                        list.append_null();
+                        continue;
+                    };
+                    for part in re.split(text) {
+                        list.values().append_value(part);
+                    }
+                    list.append(true);
                 }
-                list.append(true);
-            }
-            Ok(Arc::new(list.finish()) as ArrayRef)
+                Ok(Arc::new(list.finish()) as ArrayRef)
+            })
         },
         vec![],
     )(&args[..1])

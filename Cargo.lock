@@ -1612,6 +1612,7 @@ dependencies = [
 name = "datafusion-pg-functions"
 version = "0.3.0"
 dependencies = [
+ "arrow-schema",
  "async-trait",
  "chrono",
  "datafusion",
@@ -1621,6 +1622,8 @@ dependencies = [
  "libm",
  "rand 0.10.5",
  "regex",
+ "serde",
+ "serde_json",
  "sqllogictest",
  "tokio",
  "unicode-normalization",

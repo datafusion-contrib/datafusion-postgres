@@ -86,6 +86,9 @@ use datafusion::execution::FunctionRegistry;
 
 mod coercion;
 
+#[cfg(any(feature = "string", feature = "json"))]
+pub(crate) mod util;
+
 // One module per PostgreSQL function category. Each module is gated by its
 // matching Cargo feature (see lib.rs docs / Cargo.toml `[features]`).
 #[cfg(feature = "array")]
@@ -217,7 +220,8 @@ mod tests {
         if cfg!(any(
             feature = "math",
             feature = "string",
-            feature = "datetime"
+            feature = "datetime",
+            feature = "json"
         )) {
             assert!(n > 0, "enabled categories should register UDFs");
         } else {
