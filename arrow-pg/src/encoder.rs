@@ -1,7 +1,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 #[cfg(feature = "pgvector")]
 use half::f16;
 
@@ -92,6 +92,69 @@ impl ToSql for PgChar<'_> {
 }
 
 impl ToSqlText for PgChar<'_> {
+    fn to_sql_text(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+        format_options: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, ToSqlError> {
+        self.0.to_sql_text(ty, out, format_options)
+    }
+}
+
+/// A Postgres `json` or `jsonb` value stored as a UTF-8 string: in binary
+/// format, `jsonb` is prefixed with version byte `1` while `json` writes the
+/// raw bytes directly; in text format, both write the raw JSON string.
+#[derive(Debug)]
+struct PgJson<'a>(&'a str);
+
+impl ToSql for PgJson<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<postgres_types::IsNull, ToSqlError> {
+        if *ty == Type::JSONB {
+            out.put_u8(1);
+        }
+        out.put_slice(self.0.as_bytes());
+        Ok(postgres_types::IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::JSON | Type::JSONB)
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
+impl ToSqlText for PgJson<'_> {
+    fn to_sql_text(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+        format_options: &pgwire::types::format::FormatOptions,
+    ) -> Result<postgres_types::IsNull, ToSqlError> {
+        self.0.to_sql_text(ty, out, format_options)
+    }
+}
+
+/// A Postgres `uuid` value stored as a UTF-8 string: in binary format, parses
+/// the string into a 16-byte UUID and writes the binary representation; in text
+/// format, writes the raw UUID string directly.
+#[derive(Debug)]
+struct PgUuid<'a>(&'a str);
+
+impl ToSql for PgUuid<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<postgres_types::IsNull, ToSqlError> {
+        let parsed = uuid::Uuid::parse_str(self.0)?;
+        parsed.to_sql(ty, out)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        <uuid::Uuid as ToSql>::accepts(ty)
+    }
+
+    postgres_types::to_sql_checked!();
+}
+
+impl ToSqlText for PgUuid<'_> {
     fn to_sql_text(
         &self,
         ty: &Type,
@@ -414,12 +477,9 @@ fn encode_values(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()> {
         DataType::Decimal256(_, s) => sink.encode(arr.as_primitive::<Decimal256Type>(), |v| {
             decimal_from_i256(v, *s).map(Some)
         }),
-        DataType::Utf8 if *sink.value_type() == Type::CHAR => {
-            sink.encode(arr.as_string::<i32>(), |v| ok(PgChar(v)))
-        }
-        DataType::Utf8 => sink.encode(arr.as_string::<i32>(), ok),
-        DataType::LargeUtf8 => sink.encode(arr.as_string::<i64>(), ok),
-        DataType::Utf8View => sink.encode(arr.as_string_view(), ok),
+        DataType::Utf8 => encode_strings(sink, arr.as_string::<i32>()),
+        DataType::LargeUtf8 => encode_strings(sink, arr.as_string::<i64>()),
+        DataType::Utf8View => encode_strings(sink, arr.as_string_view()),
         DataType::Binary => sink.encode(arr.as_binary::<i32>(), ok),
         DataType::LargeBinary => sink.encode(arr.as_binary::<i64>(), ok),
         DataType::BinaryView => sink.encode(arr.as_binary_view(), ok),
@@ -485,6 +545,19 @@ fn encode_values(sink: impl ValueSink, arr: &dyn Array) -> PgWireResult<()> {
         data_type => Err(PgWireError::ApiError(ToSqlError::from(format!(
             "Unsupported Datatype {data_type} and array {arr:?}"
         )))),
+    }
+}
+
+/// Encodes the strings of `arr` as the text-backed Postgres type of `sink`.
+fn encode_strings<'a>(
+    sink: impl ValueSink,
+    arr: impl ArrayAccessor<Item = &'a str>,
+) -> PgWireResult<()> {
+    match *sink.value_type() {
+        Type::JSON | Type::JSONB => sink.encode(arr, |v| ok(PgJson(v))),
+        Type::UUID => sink.encode(arr, |v| ok(PgUuid(v))),
+        Type::CHAR => sink.encode(arr, |v| ok(PgChar(v))),
+        _ => sink.encode(arr, ok),
     }
 }
 
@@ -692,6 +765,46 @@ mod tests {
         (pg_type, value)
     }
 
+    /// Encodes the first row of the column as `pg_type` in binary and decodes
+    /// it back as `T`.
+    fn round_trip_as<T: for<'a> FromSql<'a>>(column: &ArrayRef, pg_type: Type) -> T {
+        let bytes = encode_as(column, 0, pg_type.clone(), FieldFormat::Binary).unwrap();
+        T::from_sql(&pg_type, &bytes).unwrap()
+    }
+
+    /// The same single-row string column as `Utf8`, `LargeUtf8` and `Utf8View`.
+    fn string_columns(value: &str) -> [ArrayRef; 3] {
+        [
+            Arc::new(StringArray::from(vec![value])),
+            Arc::new(LargeStringArray::from(vec![value])),
+            Arc::new(StringViewArray::from(vec![value])),
+        ]
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TestJson(String);
+
+    impl<'a> FromSql<'a> for TestJson {
+        fn from_sql(
+            ty: &Type,
+            raw: &'a [u8],
+        ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+            let text = if *ty == Type::JSONB {
+                let Some((1, text)) = raw.split_first() else {
+                    return Err("unsupported jsonb binary format version".into());
+                };
+                text
+            } else {
+                raw
+            };
+            Ok(TestJson(std::str::from_utf8(text)?.to_owned()))
+        }
+
+        fn accepts(ty: &Type) -> bool {
+            matches!(*ty, Type::JSON | Type::JSONB)
+        }
+    }
+
     #[test]
     fn encodes_fixed_size_binary() {
         let uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
@@ -897,6 +1010,55 @@ mod tests {
         let (pg_type, bytes) = encode(&column, FieldFormat::Text).unwrap();
         assert_eq!(pg_type, Type::JSON_ARRAY);
         assert_eq!(bytes, br#"{"{\"a\":1}",NULL}"#);
+    }
+
+    #[test]
+    fn encodes_json_strings() {
+        let json = r#"{"a":1}"#;
+        for col in &string_columns(json) {
+            for (pg_type, binary_prefix) in [(Type::JSON, &b""[..]), (Type::JSONB, &[1][..])] {
+                let binary = encode_as(col, 0, pg_type.clone(), FieldFormat::Binary).unwrap();
+                assert_eq!(
+                    binary,
+                    [binary_prefix, json.as_bytes()].concat(),
+                    "{pg_type}"
+                );
+                let text = encode_as(col, 0, pg_type.clone(), FieldFormat::Text).unwrap();
+                assert_eq!(text, json.as_bytes(), "{pg_type}");
+            }
+        }
+
+        let list_col = list_column(Arc::new(StringArray::from(vec![Some(json), None])), |f| f);
+        for pg_type in [Type::JSON_ARRAY, Type::JSONB_ARRAY] {
+            let value = round_trip_as::<Vec<Option<TestJson>>>(&list_col, pg_type.clone());
+            assert_eq!(value, [Some(TestJson(json.to_string())), None], "{pg_type}");
+            let text = encode_as(&list_col, 0, pg_type.clone(), FieldFormat::Text).unwrap();
+            assert_eq!(text, br#"{"{\"a\":1}",NULL}"#, "{pg_type}");
+        }
+    }
+
+    #[test]
+    fn encodes_uuid_strings() {
+        let uuid_str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        let uuid = uuid::uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8");
+        for col in &string_columns(uuid_str) {
+            let binary = encode_as(col, 0, Type::UUID, FieldFormat::Binary).unwrap();
+            assert_eq!(binary, uuid.as_bytes());
+            let text = encode_as(col, 0, Type::UUID, FieldFormat::Text).unwrap();
+            assert_eq!(text, uuid_str.as_bytes());
+        }
+
+        let list_col = list_column(
+            Arc::new(StringArray::from(vec![Some(uuid_str), None])),
+            |f| f,
+        );
+        let value = round_trip_as::<Vec<Option<uuid::Uuid>>>(&list_col, Type::UUID_ARRAY);
+        assert_eq!(value, [Some(uuid), None]);
+        let text = encode_as(&list_col, 0, Type::UUID_ARRAY, FieldFormat::Text).unwrap();
+        assert_eq!(text, format!("{{{uuid_str},NULL}}").as_bytes());
+
+        let invalid: ArrayRef = Arc::new(StringArray::from(vec!["not-a-uuid"]));
+        assert!(encode_as(&invalid, 0, Type::UUID, FieldFormat::Binary).is_err());
     }
 
     #[test]

@@ -32,6 +32,7 @@ rustls-pemfile = "2.0"
 rustls-pki-types = "1.14"
 
 [dev-dependencies]
+arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
 env_logger = "0.11"
 pgvector = { version = "0.4", features = ["halfvec", "postgres"] }
 postgres = "0.19"
