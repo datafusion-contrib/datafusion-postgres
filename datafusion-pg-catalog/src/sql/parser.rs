@@ -286,6 +286,65 @@ impl Default for PostgresCompatibilityParser {
 
 impl PostgresCompatibilityParser {
     pub fn new() -> Self {
+        Self::new_with_rewrite_rules(Self::default_rewrite_rules())
+    }
+
+    /// The rewrite rules [`Self::new`] applies, in application order.
+    ///
+    /// Exposed so callers can start from the standard set and add, remove
+    /// or reorder rules before handing the result to
+    /// [`Self::new_with_rewrite_rules`]. Every rule here is public in
+    /// [`super::rules`], so an opt-in list can also be built from scratch.
+    ///
+    /// Note that some rules depend on their position in this list; keep the
+    /// relative order of the ones you retain (see the inline comments).
+    pub fn default_rewrite_rules() -> Vec<Arc<dyn SqlStatementRewriteRule>> {
+        vec![
+            // The blacklist substitution in `parse()` runs before any of
+            // these rules, so by the time they see the statement any
+            // blacklisted fragment has already been replaced.
+            Arc::new(AliasDuplicatedProjectionRewrite),
+            Arc::new(ResolveUnqualifiedIdentifier),
+            Arc::new(RewriteArrayAnyAllOperation),
+            Arc::new(PrependUnqualifiedPgTableName),
+            Arc::new(StripCallableQualifier),
+            Arc::new(FixArrayLiteral),
+            Arc::new(CurrentUserVariableToSessionUserFunctionCall),
+            Arc::new(StripCollate),
+            Arc::new(RewritePgCatalogOperator),
+            // Resolve forward oid-alias casts (`'x'::regclass`, ...) to oid
+            // values BEFORE RemoveSubqueryFromProjection runs, so the
+            // emitted scalar subqueries it produces get its LIMIT 1 stamp.
+            Arc::new(RewriteRegCastToSubquery::new()),
+            Arc::new(RemoveSubqueryFromProjection),
+            Arc::new(FixVersionColumnName),
+        ]
+    }
+
+    /// Build a parser that applies exactly `rewrite_rules`, in the given
+    /// order, instead of the standard set from [`Self::default_rewrite_rules`].
+    ///
+    /// Use this to opt in to a custom rule list -- for example to drop a
+    /// rule that is too aggressive for your workload, or to insert your own
+    /// [`SqlStatementRewriteRule`] at a specific position. The blacklist
+    /// behaviour is the same as for [`Self::new`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
+    /// use datafusion_pg_catalog::sql::rules::{FixVersionColumnName, SqlStatementRewriteRule};
+    ///
+    /// // Only the rules we ask for, nothing else.
+    /// let rules: Vec<Arc<dyn SqlStatementRewriteRule>> = vec![Arc::new(FixVersionColumnName)];
+    /// let parser = PostgresCompatibilityParser::new_with_rewrite_rules(rules);
+    ///
+    /// let sql = parser.parse("SELECT version()").unwrap()[0].to_string();
+    /// assert_eq!(sql, "SELECT version() AS version");
+    /// ```
+    pub fn new_with_rewrite_rules(rewrite_rules: Vec<Arc<dyn SqlStatementRewriteRule>>) -> Self {
         let mut mapping = Vec::with_capacity(BLACKLIST_SQL_MAPPING.len());
 
         for (sql_from, sql_to) in BLACKLIST_SQL_MAPPING {
@@ -308,27 +367,6 @@ impl PostgresCompatibilityParser {
                     .collect(),
             ));
         }
-
-        let rewrite_rules: Vec<Arc<dyn SqlStatementRewriteRule>> = vec![
-            // The blacklist substitution in `parse()` runs before any of
-            // these rules, so by the time they see the statement any
-            // blacklisted fragment has already been replaced.
-            Arc::new(AliasDuplicatedProjectionRewrite),
-            Arc::new(ResolveUnqualifiedIdentifier),
-            Arc::new(RewriteArrayAnyAllOperation),
-            Arc::new(PrependUnqualifiedPgTableName),
-            Arc::new(StripCallableQualifier),
-            Arc::new(FixArrayLiteral),
-            Arc::new(CurrentUserVariableToSessionUserFunctionCall),
-            Arc::new(StripCollate),
-            Arc::new(RewritePgCatalogOperator),
-            // Resolve forward oid-alias casts (`'x'::regclass`, ...) to oid
-            // values BEFORE RemoveSubqueryFromProjection runs, so the
-            // emitted scalar subqueries it produces get its LIMIT 1 stamp.
-            Arc::new(RewriteRegCastToSubquery::new()),
-            Arc::new(RemoveSubqueryFromProjection),
-            Arc::new(FixVersionColumnName),
-        ];
 
         Self {
             blacklist: mapping,
@@ -741,5 +779,47 @@ mod tests {
             .parse("SELECT \"abort\" FROM t")
             .expect("failed to parse");
         assert!(stmts[0].to_string().contains("\"abort\""));
+    }
+
+    #[test]
+    fn test_new_with_rewrite_rules_opt_in() {
+        // Two inputs that each exercise a distinct default rule:
+        //  * RemoveSubqueryFromProjection stamps `LIMIT 1` on a scalar subquery
+        //  * FixVersionColumnName aliases `version()` to `version`
+        let subquery = "SELECT (SELECT 1) AS x";
+        let version = "SELECT version()";
+
+        // An empty rule list applies nothing: statements come back verbatim.
+        let parser = PostgresCompatibilityParser::new_with_rewrite_rules(vec![]);
+        assert_eq!(parser.parse(subquery).unwrap()[0].to_string(), subquery);
+        assert_eq!(parser.parse(version).unwrap()[0].to_string(), version);
+
+        // Only the rules we name run -- FixVersionColumnName applies, but
+        // without RemoveSubqueryFromProjection the subquery is left alone.
+        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> = vec![Arc::new(FixVersionColumnName)];
+        let parser = PostgresCompatibilityParser::new_with_rewrite_rules(rules);
+        assert_eq!(parser.parse(subquery).unwrap()[0].to_string(), subquery);
+        assert_eq!(
+            parser.parse(version).unwrap()[0].to_string(),
+            "SELECT version() AS version"
+        );
+
+        // Handing the exposed default list back in reproduces `new()` exactly.
+        let parser = PostgresCompatibilityParser::new_with_rewrite_rules(
+            PostgresCompatibilityParser::default_rewrite_rules(),
+        );
+        let default = PostgresCompatibilityParser::new();
+        assert_eq!(
+            parser.parse(subquery).unwrap()[0].to_string(),
+            default.parse(subquery).unwrap()[0].to_string()
+        );
+        assert_eq!(
+            parser.parse(version).unwrap()[0].to_string(),
+            default.parse(version).unwrap()[0].to_string()
+        );
+        assert_eq!(
+            parser.parse(subquery).unwrap()[0].to_string(),
+            "SELECT (SELECT 1 LIMIT 1) AS x"
+        );
     }
 }
