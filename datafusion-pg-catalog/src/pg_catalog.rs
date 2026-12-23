@@ -1157,6 +1157,7 @@ pub fn create_current_database_udf(database_name: &str) -> ScalarUDF {
         Volatility::Immutable,
         Arc::new(func),
     )
+    .with_aliases(["current_catalog"])
 }
 
 pub fn create_pg_get_userbyid_udf() -> ScalarUDF {
@@ -1231,6 +1232,7 @@ pub fn create_session_user_udf() -> ScalarUDF {
         Volatility::Stable,
         Arc::new(func),
     )
+    .with_aliases(["current_user"])
 }
 
 pub fn create_pg_get_partkeydef_udf() -> ScalarUDF {
@@ -1590,7 +1592,6 @@ mod test {
     #[tokio::test]
     async fn current_database_returns_the_configured_catalog_name() {
         use crate::pg_catalog::context::EmptyContextProvider;
-        use datafusion::arrow::array::StringArray;
         use datafusion::prelude::{SessionConfig, SessionContext};
 
         // Regression: `current_database()` used to return the hardcoded
@@ -1600,21 +1601,28 @@ mod test {
         let ctx = SessionContext::new_with_config(config);
         setup_pg_catalog(&ctx, "my_database", EmptyContextProvider).unwrap();
 
-        let batches = ctx
-            .sql("SELECT current_database()")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
+        for sql in ["SELECT current_database()", "SELECT current_catalog"] {
+            let batches = collect(&ctx, sql).await;
+            assert_eq!(first_str(&batches), "my_database", "{sql}");
+        }
+    }
 
-        let value = batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("current_database() returns a Utf8 column")
-            .value(0);
-        assert_eq!(value, "my_database");
+    #[tokio::test]
+    async fn session_user_and_current_user_aliases() {
+        use crate::pg_catalog::context::EmptyContextProvider;
+        use datafusion::prelude::SessionContext;
+
+        let ctx = SessionContext::new();
+        setup_pg_catalog(&ctx, "datafusion", EmptyContextProvider).unwrap();
+
+        for sql in [
+            "SELECT session_user",
+            "SELECT current_user",
+            "SELECT CURRENT_USER",
+        ] {
+            let batches = collect(&ctx, sql).await;
+            assert_eq!(first_str(&batches), "postgres", "{sql}");
+        }
     }
 
     #[tokio::test]
@@ -1695,6 +1703,17 @@ mod test {
 
     async fn collect(ctx: &SessionContext, sql: &str) -> Vec<RecordBatch> {
         ctx.sql(sql).await.unwrap().collect().await.unwrap()
+    }
+
+    /// First value of the first column of the first batch, as `utf8`.
+    fn first_str(batches: &[RecordBatch]) -> &str {
+        use datafusion::arrow::array::StringArray;
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0)
     }
 
     /// First value of the first column of the first batch, as `int4`.
