@@ -2,20 +2,17 @@ use std::sync::Arc;
 
 use datafusion::sql::sqlparser::ast::Statement;
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
-use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::tokenizer::Token;
 use datafusion::sql::sqlparser::tokenizer::TokenWithSpan;
 
 use super::rules::AliasDuplicatedProjectionRewrite;
-use super::rules::CurrentUserVariableToSessionUserFunctionCall;
+use super::rules::CurrentSchemaToFunctionCall;
 use super::rules::FixArrayLiteral;
 use super::rules::FixVersionColumnName;
 use super::rules::PrependUnqualifiedPgTableName;
 use super::rules::RemoveSubqueryFromProjection;
-use super::rules::ResolveUnqualifiedIdentifier;
-use super::rules::RewriteArrayAnyAllOperation;
 use super::rules::RewritePgCatalogOperator;
 use super::rules::RewriteRegCastToSubquery;
 use super::rules::SqlStatementRewriteRule;
@@ -304,12 +301,10 @@ impl PostgresCompatibilityParser {
             // these rules, so by the time they see the statement any
             // blacklisted fragment has already been replaced.
             Arc::new(AliasDuplicatedProjectionRewrite),
-            Arc::new(ResolveUnqualifiedIdentifier),
-            Arc::new(RewriteArrayAnyAllOperation),
             Arc::new(PrependUnqualifiedPgTableName),
             Arc::new(StripCallableQualifier),
             Arc::new(FixArrayLiteral),
-            Arc::new(CurrentUserVariableToSessionUserFunctionCall),
+            Arc::new(CurrentSchemaToFunctionCall),
             Arc::new(StripCollate),
             Arc::new(RewritePgCatalogOperator),
             // Resolve forward oid-alias casts (`'x'::regclass`, ...) to oid
@@ -386,15 +381,6 @@ impl PostgresCompatibilityParser {
             .filter(|t| !matches!(t, Token::Whitespace(_)))
             .collect();
 
-        // Rewrite the Postgres `ABORT` statement to `ROLLBACK` (they are
-        // synonyms). This must happen at the token level because sqlparser does
-        // not parse `ABORT` as a statement, so it cannot be a post-parse
-        // [`SqlStatementRewriteRule`].
-        //
-        // TODO: remove when https://github.com/apache/datafusion-sqlparser-rs/pull/2332
-        //   is released in the version of sqlparser we depend on.
-        let filtered_tokens = Self::rewrite_abort_to_rollback(filtered_tokens);
-
         // Handle empty input
         if filtered_tokens.is_empty() {
             return Ok(Vec::new());
@@ -464,21 +450,6 @@ impl PostgresCompatibilityParser {
         }
 
         Ok(result)
-    }
-
-    /// Replace every `ABORT` keyword token with `ROLLBACK` (see
-    /// [`Self::maybe_replace_tokens`] for rationale).
-    fn rewrite_abort_to_rollback(tokens: Vec<Token>) -> Vec<Token> {
-        tokens
-            .into_iter()
-            .map(|t| {
-                if matches!(&t, Token::Word(w) if w.keyword == Keyword::ABORT) {
-                    Token::make_keyword("ROLLBACK")
-                } else {
-                    t
-                }
-            })
-            .collect()
     }
 
     fn parse_tokens(&self, tokens: Vec<Token>) -> Result<Vec<Statement>, ParserError> {
@@ -760,10 +731,9 @@ mod tests {
     }
 
     #[test]
-    fn test_abort_rewritten_to_rollback() {
-        // ABORT is a Postgres synonym for ROLLBACK; sqlparser does not parse it
-        // as a statement, so the token-level rewrite_abort_to_rollback turns
-        // it into ROLLBACK before parsing.
+    fn test_abort_parsed_as_rollback() {
+        // ABORT is a Postgres synonym for ROLLBACK; sqlparser parses it
+        // natively as `Statement::Rollback`.
         let parser = PostgresCompatibilityParser::new();
         let stmts = parser.parse("ABORT").expect("failed to parse");
         assert_eq!(stmts.len(), 1);
@@ -773,12 +743,11 @@ mod tests {
         let stmts = parser.parse("ABORT AND CHAIN").expect("failed to parse");
         assert_eq!(stmts[0].to_string(), "ROLLBACK AND CHAIN");
 
-        // A column named `abort` (quoted) must NOT be rewritten -- only the
-        // bare keyword form is a statement.
+        // Columns named `abort` (quoted or unquoted) must stay untouched.
         let stmts = parser
-            .parse("SELECT \"abort\" FROM t")
+            .parse("SELECT \"abort\", abort FROM t")
             .expect("failed to parse");
-        assert!(stmts[0].to_string().contains("\"abort\""));
+        assert_eq!(stmts[0].to_string(), "SELECT \"abort\", abort FROM t");
     }
 
     #[test]

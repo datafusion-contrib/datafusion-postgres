@@ -12,15 +12,12 @@ use datafusion::sql::sqlparser::ast::CastKind;
 use datafusion::sql::sqlparser::ast::DataType;
 use datafusion::sql::sqlparser::ast::Expr;
 use datafusion::sql::sqlparser::ast::Function;
-use datafusion::sql::sqlparser::ast::FunctionArg;
-use datafusion::sql::sqlparser::ast::FunctionArgExpr;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
 use datafusion::sql::sqlparser::ast::Ident;
 use datafusion::sql::sqlparser::ast::LimitClause;
 use datafusion::sql::sqlparser::ast::ObjectName;
 use datafusion::sql::sqlparser::ast::ObjectNamePart;
-use datafusion::sql::sqlparser::ast::OrderByKind;
 use datafusion::sql::sqlparser::ast::Query;
 use datafusion::sql::sqlparser::ast::Select;
 use datafusion::sql::sqlparser::ast::SelectItem;
@@ -28,8 +25,6 @@ use datafusion::sql::sqlparser::ast::SelectItemQualifiedWildcardKind;
 use datafusion::sql::sqlparser::ast::SetExpr;
 use datafusion::sql::sqlparser::ast::Statement;
 use datafusion::sql::sqlparser::ast::TableFactor;
-use datafusion::sql::sqlparser::ast::TableWithJoins;
-use datafusion::sql::sqlparser::ast::UnaryOperator;
 use datafusion::sql::sqlparser::ast::Value;
 use datafusion::sql::sqlparser::ast::ValueWithSpan;
 use datafusion::sql::sqlparser::ast::VisitMut;
@@ -148,306 +143,6 @@ impl SqlStatementRewriteRule for AliasDuplicatedProjectionRewrite {
     }
 }
 
-/// Prepend qualifier for order by or filter when there is qualified wildcard
-///
-/// Postgres allows unqualified identifier in ORDER BY and FILTER but it's not
-/// accepted by datafusion.
-#[derive(Debug)]
-pub struct ResolveUnqualifiedIdentifier;
-
-impl ResolveUnqualifiedIdentifier {
-    fn rewrite_unqualified_identifiers(query: &mut Box<Query>) {
-        if let SetExpr::Select(select) = query.body.as_mut() {
-            // Step 1: Find all table aliases from FROM and JOIN clauses.
-            let table_aliases = Self::get_table_aliases(&select.from);
-
-            // Step 2: Check for a single qualified wildcard in the projection.
-            let qualified_wildcard_alias = Self::get_qualified_wildcard_alias(&select.projection);
-            if qualified_wildcard_alias.is_none() || table_aliases.is_empty() {
-                return; // Conditions not met.
-            }
-
-            let wildcard_alias = qualified_wildcard_alias.unwrap();
-
-            // Step 2.5: Collect all projection aliases to avoid rewriting them
-            let projection_aliases = Self::get_projection_aliases(&select.projection);
-
-            // Step 3: Rewrite expressions in the WHERE and ORDER BY clauses.
-            if let Some(selection) = &mut select.selection {
-                Self::rewrite_expr(
-                    selection,
-                    &wildcard_alias,
-                    &table_aliases,
-                    &projection_aliases,
-                );
-            }
-
-            if let Some(OrderByKind::Expressions(order_by_exprs)) =
-                query.order_by.as_mut().map(|o| &mut o.kind)
-            {
-                for order_by_expr in order_by_exprs {
-                    Self::rewrite_expr(
-                        &mut order_by_expr.expr,
-                        &wildcard_alias,
-                        &table_aliases,
-                        &projection_aliases,
-                    );
-                }
-            }
-        }
-    }
-
-    fn get_table_aliases(tables: &[TableWithJoins]) -> HashSet<String> {
-        let mut aliases = HashSet::new();
-        for table_with_joins in tables {
-            if let TableFactor::Table {
-                alias: Some(alias), ..
-            } = &table_with_joins.relation
-            {
-                aliases.insert(alias.name.value.clone());
-            }
-            for join in &table_with_joins.joins {
-                if let TableFactor::Table {
-                    alias: Some(alias), ..
-                } = &join.relation
-                {
-                    aliases.insert(alias.name.value.clone());
-                }
-            }
-        }
-        aliases
-    }
-
-    fn get_qualified_wildcard_alias(projection: &[SelectItem]) -> Option<String> {
-        let mut qualified_wildcards = projection
-            .iter()
-            .filter_map(|item| {
-                if let SelectItem::QualifiedWildcard(
-                    SelectItemQualifiedWildcardKind::ObjectName(objname),
-                    _,
-                ) = item
-                {
-                    Some(
-                        objname
-                            .0
-                            .iter()
-                            .map(|v| v.as_ident().unwrap().value.clone())
-                            .collect::<Vec<_>>()
-                            .join("."),
-                    )
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        if qualified_wildcards.len() == 1 {
-            Some(qualified_wildcards.remove(0))
-        } else {
-            None
-        }
-    }
-
-    fn get_projection_aliases(projection: &[SelectItem]) -> HashSet<String> {
-        let mut aliases = HashSet::new();
-        for item in projection {
-            match item {
-                SelectItem::ExprWithAlias { alias, .. } => {
-                    aliases.insert(alias.value.clone());
-                }
-                SelectItem::UnnamedExpr(Expr::Identifier(ident)) => {
-                    aliases.insert(ident.value.clone());
-                }
-                _ => {}
-            }
-        }
-        aliases
-    }
-
-    fn rewrite_expr(
-        expr: &mut Expr,
-        wildcard_alias: &str,
-        table_aliases: &HashSet<String>,
-        projection_aliases: &HashSet<String>,
-    ) {
-        match expr {
-            // If the identifier is not a table alias itself and not already aliased in projection, rewrite it.
-            Expr::Identifier(ident)
-                if !table_aliases.contains(&ident.value)
-                    && !projection_aliases.contains(&ident.value) =>
-            {
-                *expr = Expr::CompoundIdentifier(vec![
-                    Ident::new(wildcard_alias.to_string()),
-                    ident.clone(),
-                ]);
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                Self::rewrite_expr(left, wildcard_alias, table_aliases, projection_aliases);
-                Self::rewrite_expr(right, wildcard_alias, table_aliases, projection_aliases);
-            }
-            // Add more cases for other expression types as needed (e.g., `InList`, `Between`, etc.)
-            _ => {}
-        }
-    }
-}
-
-impl SqlStatementRewriteRule for ResolveUnqualifiedIdentifier {
-    fn rewrite(&self, mut statement: Statement) -> Statement {
-        if let Statement::Query(query) = &mut statement {
-            Self::rewrite_unqualified_identifiers(query);
-        }
-
-        statement
-    }
-}
-
-/// Rewrite the Postgres `ANY`/`ALL` quantified comparison operators over
-/// arrays into DataFusion's `array_contains` function.
-///
-/// Postgres `x <op> ANY (arr)` / `x <op> ALL (arr)` have no direct DataFusion
-/// equivalent, so this rule lowers the two cases that map cleanly onto
-/// membership:
-///
-/// * `x =  ANY(arr)`  -> `array_contains(arr, x)`  (x equals some element)
-/// * `x <> ALL(arr)`  -> `NOT array_contains(arr, x)` (x differs from every
-///   element, i.e. is not a member)
-///
-/// The other two combinations are **not** handled, because `array_contains`
-/// only expresses membership, not universal quantification:
-///
-/// * `x <> ANY(arr)` (x differs from *some* element) is true for essentially
-///   every non-empty array and has no faithful lowering to membership.
-/// * `x =  ALL(arr)` (x equals *every* element) needs "all elements are x",
-///   which membership cannot express without an additional length/count check.
-///
-/// These are left untouched; if a client query uses them, DataFusion reports
-/// the unsupported operator rather than silently producing wrong results.
-///
-/// # String-literal array form
-///
-/// Postgres allows an array as a single-quoted string literal, e.g.
-/// `x = ANY('{r, l, e}')`. When the right operand is such a literal this rule
-/// parses it into an `ARRAY[...]` expression first. The parsing is **naive**:
-/// it splits on commas and treats every element as a string. That is correct
-/// for the string-array case clients actually send (privilege/role char arrays,
-/// `contyp`/`stxkind` style columns), but it does not handle quoted elements
-/// containing commas, and it assumes string element types for non-string array
-/// literals. A non-string-literal right operand (a column, `ARRAY[...]`, or a
-/// function call) is passed through unchanged.
-#[derive(Debug)]
-pub struct RewriteArrayAnyAllOperation;
-
-struct RewriteArrayAnyAllOperationVisitor;
-
-impl RewriteArrayAnyAllOperationVisitor {
-    fn any_to_array_contains(&self, left: &Expr, right: &Expr) -> Expr {
-        let array = if let Expr::Value(ValueWithSpan {
-            value: Value::SingleQuotedString(array_literal),
-            ..
-        }) = right
-        {
-            let array_literal = array_literal.trim();
-            if array_literal.starts_with('{') && array_literal.ends_with('}') {
-                let items = array_literal.trim_matches(|c| c == '{' || c == '}' || c == ' ');
-                let items = items.split(',').map(|s| s.trim()).filter(|s| !s.is_empty());
-
-                // Elements are treated as strings -- see the rule-level doc
-                // comment for why this naive split is sufficient for the array
-                // literals clients actually send (string-typed arrays) but does
-                // not handle quoted elements containing commas.
-                let elems = items
-                    .map(|s| {
-                        Expr::Value(Value::SingleQuotedString(s.to_string()).with_empty_span())
-                    })
-                    .collect();
-                Expr::Array(Array {
-                    elem: elems,
-                    named: true,
-                })
-            } else {
-                right.clone()
-            }
-        } else {
-            right.clone()
-        };
-
-        Expr::Function(Function {
-            name: ObjectName::from(vec![Ident::new("array_contains")]),
-            args: FunctionArguments::List(FunctionArgumentList {
-                args: vec![
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(array)),
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(left.clone())),
-                ],
-                duplicate_treatment: None,
-                clauses: vec![],
-            }),
-            uses_odbc_syntax: false,
-            parameters: FunctionArguments::None,
-            filter: None,
-            null_treatment: None,
-            over: None,
-            within_group: vec![],
-        })
-    }
-}
-
-impl VisitorMut for RewriteArrayAnyAllOperationVisitor {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        match expr {
-            Expr::AnyOp {
-                left,
-                compare_op,
-                right,
-                ..
-            } => match compare_op {
-                BinaryOperator::Eq => {
-                    *expr = self.any_to_array_contains(left.as_ref(), right.as_ref());
-                }
-                BinaryOperator::NotEq => {
-                    // x <> ANY(arr): true if x differs from SOME element. That
-                    // is true for almost every non-empty array and cannot be
-                    // lowered to `array_contains`; leave it for DataFusion to
-                    // report as unsupported.
-                }
-                _ => {}
-            },
-            Expr::AllOp {
-                left,
-                compare_op,
-                right,
-            } => match compare_op {
-                BinaryOperator::Eq => {
-                    // x = ALL(arr): true if EVERY element equals x. Membership
-                    // alone cannot express this; leave it for DataFusion to
-                    // report as unsupported.
-                }
-                BinaryOperator::NotEq => {
-                    *expr = Expr::UnaryOp {
-                        op: UnaryOperator::Not,
-                        expr: Box::new(self.any_to_array_contains(left.as_ref(), right.as_ref())),
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-
-        ControlFlow::Continue(())
-    }
-}
-
-impl SqlStatementRewriteRule for RewriteArrayAnyAllOperation {
-    fn rewrite(&self, mut s: Statement) -> Statement {
-        let mut visitor = RewriteArrayAnyAllOperationVisitor;
-
-        let _ = s.visit(&mut visitor);
-
-        s
-    }
-}
-
 /// Prepend qualifier to table_name
 ///
 /// Postgres has pg_catalog in search_path by default so it allow access to
@@ -500,17 +195,64 @@ impl SqlStatementRewriteRule for PrependUnqualifiedPgTableName {
     }
 }
 
+/// Rewrite Postgres brace-delimited array string literals into `ARRAY[...]`
+/// expressions that DataFusion understands.
+///
+/// Handles two forms:
+/// * Explicit array casts: `'{a, abc}'::text[]` -> `ARRAY['a', 'abc']::TEXT[]`
+/// * Uncast array operands to `ANY`/`ALL`: `x = ANY('{r, l, e}')` ->
+///   `x = ANY(ARRAY['r', 'l', 'e'])` (elements are treated as strings; DataFusion
+///   plans `ANY`/`ALL` natively).
+///
+/// The parsing is **naive**: it splits on commas and does not handle quoted
+/// elements containing commas.
 #[derive(Debug)]
 pub struct FixArrayLiteral;
+
+enum ArrayElemFormat {
+    QuotedString,
+    Unquoted,
+}
 
 struct FixArrayLiteralVisitor;
 
 impl FixArrayLiteralVisitor {
-    fn is_string_type(dt: &DataType) -> bool {
-        matches!(
-            dt,
-            DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::String(_)
-        )
+    fn elem_format(dt: &DataType) -> ArrayElemFormat {
+        match dt {
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::String(_) => {
+                ArrayElemFormat::QuotedString
+            }
+            _ => ArrayElemFormat::Unquoted,
+        }
+    }
+
+    fn rewrite_array_literal(target: &mut Expr, format: ArrayElemFormat) {
+        if let Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(array_literal),
+            ..
+        }) = target
+        {
+            let array_literal = array_literal.trim();
+            if array_literal.starts_with('{') && array_literal.ends_with('}') {
+                let items = array_literal.trim_matches(|c| c == '{' || c == '}' || c == ' ');
+                let items = items.split(',').map(|s| s.trim()).filter(|s| !s.is_empty());
+
+                let elems = items
+                    .map(|s| match format {
+                        ArrayElemFormat::QuotedString => {
+                            Expr::Value(Value::SingleQuotedString(s.to_string()).with_empty_span())
+                        }
+                        ArrayElemFormat::Unquoted => {
+                            Expr::Value(Value::Number(s.to_string(), false).with_empty_span())
+                        }
+                    })
+                    .collect();
+                *target = Expr::Array(Array {
+                    elem: elems,
+                    named: true,
+                });
+            }
+        }
     }
 }
 
@@ -518,45 +260,25 @@ impl VisitorMut for FixArrayLiteralVisitor {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Cast {
-            kind,
-            expr,
-            data_type,
-            ..
-        } = expr
-            && kind == &CastKind::DoubleColon
-            && let DataType::Array(arr) = data_type
-        {
-            // cast some to
-            if let Expr::Value(ValueWithSpan {
-                value: Value::SingleQuotedString(array_literal),
+        match expr {
+            Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr: inner,
+                data_type: DataType::Array(arr),
                 ..
-            }) = expr.as_ref()
-            {
-                let items = array_literal.trim_matches(|c| c == '{' || c == '}' || c == ' ');
-                let items = items.split(',').map(|s| s.trim()).filter(|s| !s.is_empty());
-
-                let is_text = match arr {
-                    ArrayElemTypeDef::AngleBracket(dt) => Self::is_string_type(dt.as_ref()),
-                    ArrayElemTypeDef::SquareBracket(dt, _) => Self::is_string_type(dt.as_ref()),
-                    ArrayElemTypeDef::Parenthesis(dt) => Self::is_string_type(dt.as_ref()),
-                    _ => false,
+            } => {
+                let format = match arr {
+                    ArrayElemTypeDef::AngleBracket(dt)
+                    | ArrayElemTypeDef::SquareBracket(dt, _)
+                    | ArrayElemTypeDef::Parenthesis(dt) => Self::elem_format(dt.as_ref()),
+                    _ => ArrayElemFormat::Unquoted,
                 };
-
-                let elems = items
-                    .map(|s| {
-                        if is_text {
-                            Expr::Value(Value::SingleQuotedString(s.to_string()).with_empty_span())
-                        } else {
-                            Expr::Value(Value::Number(s.to_string(), false).with_empty_span())
-                        }
-                    })
-                    .collect();
-                **expr = Expr::Array(Array {
-                    elem: elems,
-                    named: true,
-                });
+                Self::rewrite_array_literal(inner, format);
             }
+            Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
+                Self::rewrite_array_literal(right, ArrayElemFormat::QuotedString);
+            }
+            _ => {}
         }
 
         ControlFlow::Continue(())
@@ -639,52 +361,17 @@ impl SqlStatementRewriteRule for StripCallableQualifier {
     }
 }
 
-/// Rewrite postgres built-in special registers that may be referenced
-/// without parentheses into the function-call form DataFusion understands.
+/// Rewrite bare `current_schema` (without parentheses) into `current_schema()`.
 ///
-/// Postgres allows several built-in special registers to be used without
-/// parentheses -- e.g. `current_user`, `current_catalog`, `current_schema`.
-/// DataFusion only exposes these as function calls, so this rule rewrites the
-/// parenthesis-less forms. sqlparser represents them in two different ways,
-/// so the rule handles both:
-///
-///   * `current_user` and `current_catalog` are sqlparser-special-cased
-///     keywords that already parse as a zero-argument `Function` (with
-///     `FunctionArguments::None`). They only need renaming, because DataFusion
-///     exposes them under different names: `current_user` -> `session_user`,
-///     `current_catalog` -> `current_database`.
-///   * `current_schema` parses as a bare identifier and is wrapped into a
-///     zero-argument function call: `current_schema` -> `current_schema()`.
-///
-/// Because the rewritten AST is re-serialised and re-parsed by DataFusion
-/// (see `handlers.rs`), the emitted form must round-trip through the postgres
-/// dialect. sqlparser only accepts the parenthesis-less spelling for the
-/// special-cased keywords [`PARENTHESIS_LESS_KEYWORDS`]; every other target
-/// (e.g. `current_database`) must be emitted with explicit `()`.
-///
-/// Note: `version` is deliberately NOT handled here -- in postgres it is a
-/// regular function, not a special register, so `SELECT version` (no parens)
-/// is invalid and never reaches this rule.
+/// Postgres allows several built-in special registers to be referenced without
+/// parentheses. sqlparser parses `current_user`, `current_catalog`, and
+/// `session_user` natively as zero-argument `Function` nodes (resolved via UDF
+/// aliases on `session_user` and `current_database`), but `current_schema` is
+/// not in sqlparser's parenthesis-less keyword list and parses as a bare
+/// `Expr::Identifier`. This rule wraps it into an explicit `current_schema()`
+/// call so DataFusion resolves it as the `current_schema` UDF.
 #[derive(Debug)]
-pub struct CurrentUserVariableToSessionUserFunctionCall;
-
-/// `(postgres function name, target function name)` for the parenthesis-less
-/// `Function` nodes produced by sqlparser that need renaming.
-const BUILTIN_FUNCTION_RENAME: &[(&str, &str)] = &[
-    ("current_user", "session_user"),
-    ("current_catalog", "current_database"),
-];
-
-/// sqlparser special-cases these keywords into a parenthesis-less zero-argument
-/// `Function` (see sqlparser's `Parser::parse_word`). They -- and only they --
-/// may be emitted without parentheses; `name()` does not re-parse for them, so
-/// any other target must be serialised as an explicit `name()` call.
-const PARENTHESIS_LESS_KEYWORDS: &[&str] =
-    &["current_catalog", "current_user", "session_user", "user"];
-
-/// `(identifier, target function name)` for bare identifiers that must be
-/// wrapped into a zero-argument function call.
-const BARE_IDENTIFIER_TO_FUNCTION: &[(&str, &str)] = &[("current_schema", "current_schema")];
+pub struct CurrentSchemaToFunctionCall;
 
 fn empty_function_call(name: &str) -> Expr {
     Expr::Function(Function {
@@ -703,65 +390,26 @@ fn empty_function_call(name: &str) -> Expr {
     })
 }
 
-struct CurrentUserVariableToSessionUserFunctionCallVisitor;
+struct CurrentSchemaToFunctionCallVisitor;
 
-impl CurrentUserVariableToSessionUserFunctionCallVisitor {
-    fn last_ident_lower(name: &ObjectName) -> Option<String> {
-        name.0
-            .last()
-            .and_then(|part| part.as_ident())
-            .map(|ident| ident.value.to_lowercase())
-    }
-}
-
-impl VisitorMut for CurrentUserVariableToSessionUserFunctionCallVisitor {
+impl VisitorMut for CurrentSchemaToFunctionCallVisitor {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        // Bare identifier -> zero-argument function call.
         if let Expr::Identifier(ident) = expr
             && ident.quote_style.is_none()
+            && ident.value.eq_ignore_ascii_case("current_schema")
         {
-            let lower = ident.value.to_lowercase();
-            if let Some(&(_, target)) = BARE_IDENTIFIER_TO_FUNCTION
-                .iter()
-                .find(|(name, _)| *name == lower)
-            {
-                *expr = empty_function_call(target);
-            }
-        }
-
-        // Parenthesis-less `Function` (or explicit call) -> rename where needed.
-        // A parenthesis-less `FunctionArguments::None` is only kept as-is when
-        // the *target* is itself a parenthesis-less special keyword; otherwise
-        // it is normalised to an empty argument list so the rewritten SQL
-        // re-parses as a real `name()` call (the parenthesis-less spelling does
-        // not round-trip for non-special names such as `current_database`).
-        if let Expr::Function(func) = expr
-            && let Some(fname) = Self::last_ident_lower(&func.name)
-            && let Some(&(_, target)) = BUILTIN_FUNCTION_RENAME
-                .iter()
-                .find(|(name, _)| *name == fname)
-        {
-            func.name = ObjectName::from(vec![Ident::new(target)]);
-            if matches!(func.args, FunctionArguments::None)
-                && !PARENTHESIS_LESS_KEYWORDS.contains(&target)
-            {
-                func.args = FunctionArguments::List(FunctionArgumentList {
-                    args: vec![],
-                    duplicate_treatment: None,
-                    clauses: vec![],
-                });
-            }
+            *expr = empty_function_call("current_schema");
         }
 
         ControlFlow::Continue(())
     }
 }
 
-impl SqlStatementRewriteRule for CurrentUserVariableToSessionUserFunctionCall {
+impl SqlStatementRewriteRule for CurrentSchemaToFunctionCall {
     fn rewrite(&self, mut s: Statement) -> Statement {
-        let mut visitor = CurrentUserVariableToSessionUserFunctionCallVisitor;
+        let mut visitor = CurrentSchemaToFunctionCallVisitor;
 
         let _ = s.visit(&mut visitor);
         s
@@ -1347,66 +995,6 @@ mod tests {
     }
 
     #[test]
-    fn test_qualifier_prepend() {
-        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
-            vec![Arc::new(ResolveUnqualifiedIdentifier)];
-
-        assert_rewrite!(
-            &rules,
-            "SELECT n.* FROM pg_catalog.pg_namespace n WHERE nspname = 'pg_catalog' ORDER BY nspname",
-            "SELECT n.* FROM pg_catalog.pg_namespace n WHERE n.nspname = 'pg_catalog' ORDER BY n.nspname"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT * FROM pg_catalog.pg_namespace ORDER BY nspname",
-            "SELECT * FROM pg_catalog.pg_namespace ORDER BY nspname"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT n.oid,n.*,d.description FROM pg_catalog.pg_namespace n LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=n.oid AND d.objsubid=0 AND d.classoid='pg_namespace' ORDER BY nspsname",
-            "SELECT n.oid, n.*, d.description FROM pg_catalog.pg_namespace n LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid = n.oid AND d.objsubid = 0 AND d.classoid = 'pg_namespace' ORDER BY n.nspsname"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT i.*,i.indkey as keys,c.relname,c.relnamespace,c.relam,c.reltablespace,tc.relname as tabrelname,dsc.description FROM pg_catalog.pg_index i INNER JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid INNER JOIN pg_catalog.pg_class tc ON tc.oid=i.indrelid LEFT OUTER JOIN pg_catalog.pg_description dsc ON i.indexrelid=dsc.objoid WHERE i.indrelid=1 ORDER BY tabrelname, c.relname",
-            "SELECT i.*, i.indkey AS keys, c.relname, c.relnamespace, c.relam, c.reltablespace, tc.relname AS tabrelname, dsc.description FROM pg_catalog.pg_index i INNER JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid INNER JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid LEFT OUTER JOIN pg_catalog.pg_description dsc ON i.indexrelid = dsc.objoid WHERE i.indrelid = 1 ORDER BY tabrelname, c.relname"
-        );
-    }
-
-    #[test]
-    fn test_any_to_array_contains() {
-        let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
-            vec![Arc::new(RewriteArrayAnyAllOperation)];
-
-        assert_rewrite!(
-            &rules,
-            "SELECT a = ANY(current_schemas(true))",
-            "SELECT array_contains(current_schemas(true), a)"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT a <> ALL(current_schemas(true))",
-            "SELECT NOT array_contains(current_schemas(true), a)"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT a = ANY('{r, l, e}')",
-            "SELECT array_contains(ARRAY['r', 'l', 'e'], a)"
-        );
-
-        assert_rewrite!(
-            &rules,
-            "SELECT a FROM tbl WHERE a = ANY(current_schemas(true))",
-            "SELECT a FROM tbl WHERE array_contains(current_schemas(true), a)"
-        );
-    }
-
-    #[test]
     fn test_prepend_unqualified_table_name() {
         let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
             vec![Arc::new(PrependUnqualifiedPgTableName)];
@@ -1469,6 +1057,44 @@ mod tests {
             "SELECT '{t, f}'::bool[]",
             "SELECT ARRAY[t, f]::BOOL[]"
         );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a = ANY('{r, l, e}')",
+            "SELECT a = ANY(ARRAY['r', 'l', 'e'])"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a <> ALL('{r, l, e}')",
+            "SELECT a <> ALL(ARRAY['r', 'l', 'e'])"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a = ANY('{1, 2}'::int[])",
+            "SELECT a = ANY(ARRAY[1, 2]::INT[])"
+        );
+
+        // Non-literal ANY/ALL operands (arrays, functions, subqueries) are left
+        // intact for DataFusion's native planner.
+        assert_rewrite!(
+            &rules,
+            "SELECT a = ANY(current_schemas(true))",
+            "SELECT a = ANY(current_schemas(true))"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a <> ALL(current_schemas(true))",
+            "SELECT a <> ALL(current_schemas(true))"
+        );
+
+        assert_rewrite!(
+            &rules,
+            "SELECT a = ANY(SELECT b FROM tbl)",
+            "SELECT a = ANY(SELECT b FROM tbl)"
+        );
     }
 
     #[test]
@@ -1483,37 +1109,23 @@ mod tests {
     }
 
     #[test]
-    fn test_current_user() {
+    fn test_current_schema() {
         let rules: Vec<Arc<dyn SqlStatementRewriteRule>> =
-            vec![Arc::new(CurrentUserVariableToSessionUserFunctionCall)];
+            vec![Arc::new(CurrentSchemaToFunctionCall)];
 
-        // current_user -> session_user. `session_user` is a sqlparser-special
-        // keyword, so it must stay parenthesis-less to round-trip through the
-        // postgres dialect (re-parsed by DataFusion downstream).
-        assert_rewrite!(&rules, "SELECT current_user", "SELECT session_user");
-        assert_rewrite!(&rules, "SELECT CURRENT_USER", "SELECT session_user");
-        assert_rewrite!(
-            &rules,
-            "SELECT is_null(current_user)",
-            "SELECT is_null(session_user)"
-        );
-
-        // current_catalog -> current_database. `current_database` is NOT a
-        // special keyword, so it needs explicit `()` to re-parse as a call.
-        assert_rewrite!(
-            &rules,
-            "SELECT current_catalog",
-            "SELECT current_database()"
-        );
-
-        // version is deliberately not rewritten: in postgres it is a regular
-        // function, not a special register, so `SELECT version` (no parens) is
-        // invalid and `SELECT version()` is already the canonical form.
-        assert_rewrite!(&rules, "SELECT version", "SELECT version");
-        assert_rewrite!(&rules, "SELECT version()", "SELECT version()");
-
-        // current_schema -> current_schema()
+        // Bare unquoted current_schema -> current_schema()
         assert_rewrite!(&rules, "SELECT current_schema", "SELECT current_schema()");
+        assert_rewrite!(&rules, "SELECT CURRENT_SCHEMA", "SELECT current_schema()");
+        // Quoted identifier stays untouched
+        assert_rewrite!(
+            &rules,
+            "SELECT \"current_schema\" FROM t",
+            "SELECT \"current_schema\" FROM t"
+        );
+        // current_user / current_catalog are resolved via UDF aliases and pass
+        // through unchanged.
+        assert_rewrite!(&rules, "SELECT current_user", "SELECT current_user");
+        assert_rewrite!(&rules, "SELECT current_catalog", "SELECT current_catalog");
     }
 
     #[test]
