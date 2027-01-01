@@ -10,7 +10,8 @@ use datafusion::logical_expr::{
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
-    ContextModifier, Expr, ObjectName, Reset, ResetStatement, Set, Statement,
+    ContextModifier, DiscardObject, Expr, ObjectName, Reset, ResetStatement, Set,
+    SetSessionAuthorizationParamKind, Statement,
 };
 use log::{info, warn};
 use pgwire::api::ClientInfo;
@@ -45,6 +46,24 @@ impl QueryHook for SetShowHook {
             Statement::Reset { .. } => {
                 try_respond_reset_statements(client, statement, session_context).await
             }
+            Statement::Discard {
+                object_type: DiscardObject::ALL,
+            } => Some(discard_all(client, session_context).await),
+            // psycopg invalidates its prepared statement cache after rollbacks.
+            // Quoted "all" is a statement name, not the ALL keyword.
+            Statement::Deallocate { name, .. }
+                if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all") =>
+            {
+                deallocate_all(client, session_context);
+                Some(Ok(Response::Execution(Tag::new("DEALLOCATE ALL"))))
+            }
+            // Pool cleanup: this server has neither per-session sequences
+            // nor a temporary schema. Never drop tables from shared catalogs.
+            Statement::Discard {
+                object_type: DiscardObject::TEMP | DiscardObject::SEQUENCES,
+            } => Some(Ok(Response::Execution(Tag::new(&statement.to_string())))),
+            // LISTEN isn't supported, so there can be no subscriptions.
+            Statement::UNLISTEN { .. } => Some(Ok(Response::Execution(Tag::new("UNLISTEN")))),
             Statement::ShowVariable { .. }
             | Statement::ShowStatus { .. }
             | Statement::ShowCatalogs { .. } => {
@@ -61,7 +80,12 @@ impl QueryHook for SetShowHook {
         _client: &(dyn ClientInfo + Send + Sync),
     ) -> Option<PgWireResult<LogicalPlan>> {
         match stmt {
-            Statement::Set { .. } | Statement::Reset { .. } => {
+            Statement::Set { .. }
+            | Statement::Reset { .. }
+            | Statement::UNLISTEN { .. }
+            | Statement::Discard {
+                object_type: DiscardObject::ALL | DiscardObject::TEMP | DiscardObject::SEQUENCES,
+            } => {
                 let show_schema = Arc::new(Schema::new(Vec::<Field>::new()));
                 let result = show_schema
                     .to_dfschema()
@@ -180,6 +204,11 @@ async fn try_respond_set_statements(
 
     let initial = defaults(client, session_context);
     match &set_statement {
+        Set::SetSessionAuthorization(param)
+            if param.kind == SetSessionAuthorizationParamKind::Default =>
+        {
+            return Some(Ok(Response::Execution(Tag::new("SET"))));
+        }
         Set::SingleAssignment {
             scope: None | Some(ContextModifier::Session),
             hivevar: false,
@@ -281,6 +310,36 @@ fn unsupported(statement: &impl std::fmt::Display) -> PgWireError {
         "0A000".into(),
         format!("unsupported setting: {statement}"),
     )))
+}
+
+/// Pools use DISCARD ALL when returning a connection. Restore startup
+/// settings and drop prepared plans and cursors, but keep shared catalogs.
+async fn discard_all(client: &mut dyn HookClient, ctx: &SessionContext) -> PgWireResult<Response> {
+    use pgwire::api::store::PortalStore;
+    use pgwire::messages::response::TransactionStatus;
+    if client.transaction_status() != TransactionStatus::Idle {
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".into(),
+            "25001".into(),
+            "DISCARD ALL cannot run inside a transaction block".into(),
+        ))));
+    }
+    reset_settings(client, ctx, None).await?;
+    client.portal_store().clear_portals();
+    deallocate_all(client, ctx);
+    Ok(Response::Execution(Tag::new("DISCARD ALL")))
+}
+
+fn deallocate_all(client: &dyn HookClient, ctx: &SessionContext) {
+    crate::handlers::clear_wire_statements(client);
+    // SessionState::remove_prepared is private. Rebuilding from the existing
+    // state preserves the connection's functions and catalogs but drops SQL plans.
+    let state = ctx.state_ref();
+    let mut state = state.write();
+    *state =
+        datafusion::execution::session_state::SessionStateBuilder::new_from_existing(state.clone())
+            .with_session_id(state.session_id().to_owned())
+            .build();
 }
 
 /// RESET only changes settings, not prepared statements, functions or tables.
@@ -571,18 +630,16 @@ async fn try_respond_show_statements(
             let timezone = session_time_zone(session_context).unwrap_or_else(|| "UTC".to_string());
             Some(mock_show_response("TimeZone", &timezone).map(Response::Query))
         }
+        ["standard_conforming_strings"] => {
+            Some(mock_show_response("standard_conforming_strings", "on").map(Response::Query))
+        }
         ["server_version"] => {
-            let version = format!(
-                "datafusion {} on {} {}",
-                session_context.state().version(),
-                env!("CARGO_PKG_NAME"),
-                env!("CARGO_PKG_VERSION")
-            );
+            let version = DefaultServerParameterProvider::default().server_version;
             Some(mock_show_response("server_version", &version).map(Response::Query))
         }
-        ["transaction_isolation"] => Some(
-            mock_show_response("transaction_isolation", "read uncommitted").map(Response::Query),
-        ),
+        ["transaction_isolation"] | ["transaction", "isolation", "level"] => {
+            Some(mock_show_response("transaction_isolation", "read committed").map(Response::Query))
+        }
         ["catalogs"] => {
             let catalogs = session_context.catalog_names();
             let value = catalogs.join(", ");
@@ -595,9 +652,6 @@ async fn try_respond_show_statements(
                 None => "0".to_string(),
             };
             Some(mock_show_response("statement_timeout", &timeout_str).map(Response::Query))
-        }
-        ["transaction", "isolation", "level"] => {
-            Some(mock_show_response("transaction_isolation", "read_committed").map(Response::Query))
         }
         _ => {
             let val = client_setting(client, &variables[0]);

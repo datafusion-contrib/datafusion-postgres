@@ -50,9 +50,30 @@ pub(crate) fn new_connection_session(template: &SessionContext) -> SessionContex
     // marked as "execution started" for the query that requested it. Unlike a
     // plain clone of the state, `new_from_existing` does not carry over the
     // template's session id and prepared statements.
-    SessionContext::new_with_state(
+    let ctx = SessionContext::new_with_state(
         SessionStateBuilder::new_from_existing(template.state_ref().read().clone()).build(),
-    )
+    );
+    // PostgreSQL drivers parse the numeric prefix of version(). Match the
+    // handshake without replacing a custom version function on the template.
+    use datafusion::logical_expr::{ColumnarValue, Volatility, registry::FunctionRegistry};
+    if ctx
+        .udf("version")
+        .is_ok_and(|f| f == datafusion::functions::core::version())
+    {
+        let version = format!(
+            "PostgreSQL {} (Apache DataFusion {})",
+            pgwire::api::auth::DefaultServerParameterProvider::default().server_version,
+            ctx.state().version()
+        );
+        ctx.register_udf(datafusion::prelude::create_udf(
+            "version",
+            vec![],
+            datafusion::arrow::datatypes::DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(move |_| Ok(ColumnarValue::Scalar(version.as_str().into()))),
+        ));
+    }
+    ctx
 }
 
 /// The `SessionContext` of `client`, created from `template` on first use.
