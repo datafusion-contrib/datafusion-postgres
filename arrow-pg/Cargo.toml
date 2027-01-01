@@ -35,7 +35,7 @@ pg_interval = { version = "0.6" }
 pgwire = { workspace = true, default-features = false, features = ["server-api", "pg-ext-types", "pg-type-chrono", "pg-type-uuid"] }
 postgres-types.workspace = true
 rust_decimal.workspace = true
-postgis = { version = "0.9", optional = true }
+postgis = { version = "1.0", optional = true }
 geo-postgis = { version = "0.2", optional = true }
 geo-traits = { version = "0.3", optional = true }
 uuid = "1"

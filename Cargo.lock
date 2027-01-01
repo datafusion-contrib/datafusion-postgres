@@ -417,7 +417,7 @@ dependencies = [
  "half",
  "pg_interval",
  "pgwire",
- "postgis",
+ "postgis 1.0.1",
  "postgres-types",
  "rust_decimal",
  "tokio",
@@ -646,9 +646,9 @@ checksum = "5dd9dc738b7a8311c7ade152424974d8115f2cdad61e8dab8dac9f2362298510"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -2207,7 +2207,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90fdc8b3bd7e9f4c91b8e69b508cd8a5520b83bad3e4a94b8e08a2b184a152b8"
 dependencies = [
  "geo-types",
- "postgis",
+ "postgis 0.9.0",
 ]
 
 [[package]]
@@ -2231,7 +2231,7 @@ dependencies = [
  "rstar",
  "serde",
  "spade",
- "thiserror 2.0.20",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -2305,7 +2305,7 @@ dependencies = [
  "geoarrow-schema",
  "geohash",
  "robust",
- "thiserror 2.0.20",
+ "thiserror 2.0.30",
  "wkb",
  "wkt",
 ]
@@ -3167,7 +3167,7 @@ dependencies = [
  "nix",
  "parking_lot 0.12.5",
  "percent-encoding",
- "thiserror 2.0.20",
+ "thiserror 2.0.30",
  "tokio",
  "tracing",
  "url",
@@ -3347,7 +3347,7 @@ dependencies = [
  "lazy-regex",
  "md5",
  "pg_interval",
- "postgis",
+ "postgis 0.9.0",
  "postgres-types",
  "ppp",
  "rand 0.10.5",
@@ -3359,7 +3359,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "stringprep",
- "thiserror 2.0.20",
+ "thiserror 2.0.30",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -3488,6 +3488,16 @@ dependencies = [
  "byteorder",
  "bytes",
  "postgres-types",
+]
+
+[[package]]
+name = "postgis"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3bd7043946200653a1e93e727ae70fc2da5720748bf15ffb565fa282ef23067"
+dependencies = [
+ "byteorder",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -4154,7 +4164,7 @@ dependencies = [
  "similar",
  "subst",
  "tempfile",
- "thiserror 2.0.20",
+ "thiserror 2.0.30",
  "tracing",
 ]
 
@@ -4345,11 +4355,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.20"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f"
+checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
 dependencies = [
- "thiserror-impl 2.0.20",
+ "thiserror-impl 2.0.30",
 ]
 
 [[package]]
@@ -4365,13 +4375,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.20"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af"
+checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.4",
+ "unicode-ident",
 ]
 
 [[package]]
