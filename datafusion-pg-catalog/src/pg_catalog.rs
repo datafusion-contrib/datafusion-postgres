@@ -25,6 +25,10 @@ use crate::pg_catalog::catalog_info::CatalogInfo;
 use crate::pg_catalog::context::PgCatalogContextProvider;
 use crate::pg_catalog::empty_table::EmptyTable;
 
+mod columns;
+mod like_escape;
+mod type_lookup;
+
 pub mod array_bounds_udf;
 pub mod catalog_info;
 pub mod context;
@@ -271,6 +275,23 @@ impl<C: CatalogInfo, P: PgCatalogContextProvider> SchemaProvider for PgCatalogSc
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        // These keys let DataFusion prove type lookup subqueries return at
+        // most one row (e.g. the range belonging to a multirange in Npgsql).
+        let keyed = match name.to_ascii_lowercase().as_str() {
+            PG_CATALOG_TABLE_PG_RANGE => Some(
+                self.static_tables
+                    .pg_range
+                    .keyed("rngtypid", Some("rngmultitypid"))?,
+            ),
+            PG_CATALOG_TABLE_PG_TYPE => Some(self.static_tables.pg_type.keyed("oid", None)?),
+            PG_CATALOG_TABLE_PG_COLLATION => {
+                Some(self.static_tables.pg_collation.keyed("oid", None)?)
+            }
+            _ => None,
+        };
+        if let Some(table) = keyed {
+            return Ok(Some(Arc::new(table)));
+        }
         if let Some(table) = self.build_table_by_name(name)? {
             let table_provider = table.try_into_table_provider()?;
             Ok(Some(table_provider))
@@ -516,6 +537,16 @@ impl ArrowTable {
             schema: reader.schema(),
             data: reader.collect::<Result<_, _>>()?,
         })
+    }
+
+    fn keyed(&self, primary: &str, unique: Option<&str>) -> Result<MemTable> {
+        use datafusion::common::{Constraint, Constraints};
+        let mut keys = vec![Constraint::PrimaryKey(vec![self.schema.index_of(primary)?])];
+        if let Some(column) = unique {
+            keys.push(Constraint::Unique(vec![self.schema.index_of(column)?]));
+        }
+        let table = MemTable::try_new(self.schema(), vec![self.data.clone()])?;
+        Ok(table.with_constraints(Constraints::new_unverified(keys)))
     }
 
     /// Convert the arrow data into datafusion MemTable
@@ -1007,6 +1038,17 @@ where
     session_context.register_udf(has_privilege_udf::create_has_privilege_udf(
         "has_any_column_privilege",
     ));
+    session_context.register_udf(like_escape::udf());
+    // No user index DDL is exposed by this catalog.
+    session_context.register_udf(constant_udf(
+        "pg_get_indexdef",
+        vec![DataType::Int32, DataType::Int64, DataType::Boolean],
+        ScalarValue::Utf8(None),
+        Volatility::Stable,
+    ));
+    for function in type_lookup::type_functions(&static_tables.pg_type) {
+        session_context.register_udf(function);
+    }
     session_context.register_udf(create_pg_table_is_visible());
     session_context.register_udf(format_type::create_format_type_udf());
     session_context.register_udf(create_session_user_udf());
@@ -1045,6 +1087,25 @@ where
             .with_type_planner(Arc::new(oid_type_planner::PgOidTypePlanner))
             .build();
         *state.write() = new_state;
+    }
+
+    // The session may expose multiple catalogs, all sharing these planners.
+    {
+        use datafusion::logical_expr::registry::FunctionRegistry;
+        let state = session_context.state_ref();
+        let mut state = state.write();
+        if state
+            .config()
+            .get_extension::<columns::ColumnsPlanner>()
+            .is_none()
+        {
+            let columns = Arc::new(columns::ColumnsPlanner);
+            state.register_expr_planner(Arc::new(type_lookup::RegprocPlanner::new(
+                &static_tables.pg_proc,
+            )))?;
+            state.register_relation_planner(columns.clone())?;
+            state.config_mut().set_extension(columns);
+        }
     }
 
     // Widen Postgres int4 bounds to int8 for `generate_series`/`range`. Their

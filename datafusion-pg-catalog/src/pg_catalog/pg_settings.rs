@@ -56,7 +56,10 @@ impl PgSettingsView {
         let mut sourceline: Vec<Option<i32>> = Vec::new();
         let mut pending_restart: Vec<Option<bool>> = Vec::new();
 
-        let data = vec![("standard_conforming_strings", "on")];
+        let data = [
+            ("standard_conforming_strings", "on"),
+            ("max_index_keys", "32"),
+        ];
 
         for (setting_name, setting_val) in data {
             name.push(Some(setting_name));

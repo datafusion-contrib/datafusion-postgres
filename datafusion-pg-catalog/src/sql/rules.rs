@@ -373,11 +373,15 @@ impl SqlStatementRewriteRule for StripCallableQualifier {
 #[derive(Debug)]
 pub struct CurrentSchemaToFunctionCall;
 
-fn empty_function_call(name: &str) -> Expr {
+fn function_call(name: &str, args: Vec<Expr>) -> Expr {
+    use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr};
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::new(name)]),
         args: FunctionArguments::List(FunctionArgumentList {
-            args: vec![],
+            args: args
+                .into_iter()
+                .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                .collect(),
             duplicate_treatment: None,
             clauses: vec![],
         }),
@@ -400,7 +404,7 @@ impl VisitorMut for CurrentSchemaToFunctionCallVisitor {
             && ident.quote_style.is_none()
             && ident.value.eq_ignore_ascii_case("current_schema")
         {
-            *expr = empty_function_call("current_schema");
+            *expr = function_call("current_schema", vec![]);
         }
 
         ControlFlow::Continue(())
@@ -413,6 +417,104 @@ impl SqlStatementRewriteRule for CurrentSchemaToFunctionCall {
 
         let _ = s.visit(&mut visitor);
         s
+    }
+}
+
+/// Lower PostgreSQL expression forms to DataFusion equivalents. These
+/// transformations are independent of the surrounding query and table names.
+#[derive(Debug)]
+pub struct PostgresExpressions;
+
+impl SqlStatementRewriteRule for PostgresExpressions {
+    fn rewrite(&self, mut s: Statement) -> Statement {
+        let _ = s.visit(&mut PostgresExpressions);
+        s
+    }
+}
+
+impl VisitorMut for PostgresExpressions {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        use datafusion::sql::sqlparser::ast::{
+            AccessExpr, FunctionArg::Unnamed, FunctionArgExpr::Expr as Arg, Subscript,
+        };
+        let string = |s: &str| Expr::Value(Value::SingleQuotedString(s.into()).with_empty_span());
+        let one = || Expr::Value(Value::Number("1".into(), false).with_empty_span());
+        let subscripts = |array: Expr, dim: Expr| {
+            let upper = function_call("array_upper", vec![array, dim]);
+            // generate_series is bigint in DataFusion; PostgreSQL subscripts are int4.
+            Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(function_call(
+                    "unnest",
+                    vec![function_call("generate_series", vec![one(), upper])],
+                )),
+                data_type: DataType::Int(None),
+                format: None,
+            }
+        };
+        match expr {
+            // PostgreSQL (record).field is DataFusion (record)['field'].
+            Expr::CompoundFieldAccess { root, access_chain }
+                if matches!(root.as_ref(), Expr::Nested(_)) =>
+            {
+                for access in access_chain {
+                    if let AccessExpr::Dot(Expr::Identifier(id)) = access {
+                        let name = if id.quote_style.is_none() {
+                            id.value.to_ascii_lowercase()
+                        } else {
+                            id.value.clone()
+                        };
+                        *access = AccessExpr::Subscript(Subscript::Index {
+                            index: string(&name),
+                        });
+                    }
+                }
+            }
+            Expr::Function(f)
+                if let FunctionArguments::List(args) = &f.args
+                    && let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice()
+                    && id.quote_style.is_none() =>
+            {
+                match (id.value.to_ascii_lowercase().as_str(), args.args.as_slice()) {
+                    ("generate_subscripts", [Unnamed(Arg(array)), Unnamed(Arg(dim))]) => {
+                        *expr = subscripts(array.clone(), dim.clone());
+                    }
+                    // Both unnests run in lockstep in a SELECT projection.
+                    ("_pg_expandarray", [Unnamed(Arg(array))]) => {
+                        *expr = function_call(
+                            "named_struct",
+                            vec![
+                                string("x"),
+                                function_call("unnest", vec![array.clone()]),
+                                string("n"),
+                                subscripts(array.clone(), one()),
+                            ],
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Like {
+                pattern,
+                escape_char,
+                ..
+            }
+            | Expr::ILike {
+                pattern,
+                escape_char,
+                ..
+            } if let Some(escape) = escape_char.as_ref()
+                && !matches!(escape.as_ref(), Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) if s == "\\") =>
+            {
+                **pattern =
+                    function_call("like_escape", vec![(**pattern).clone(), (**escape).clone()]);
+                *escape_char = None;
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -742,6 +844,16 @@ impl VisitorMut for RewriteRegCastToSubqueryVisitor<'_> {
             *expr = if let Some(lit) = Self::numeric_string_to_literal(operand) {
                 lit
             } else {
+                // pg_proc.proname stores an unqualified name.
+                if Self::normalize_type_name(data_type) == "regproc"
+                    && let Expr::Value(ValueWithSpan {
+                        value: Value::SingleQuotedString(name),
+                        ..
+                    }) = operand.as_mut()
+                    && let Some(bare) = name.strip_prefix("pg_catalog.")
+                {
+                    *name = bare.to_owned();
+                }
                 Self::create_subquery(template, operand)
             };
         }

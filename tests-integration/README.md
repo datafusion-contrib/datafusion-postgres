@@ -42,6 +42,37 @@ This directory contains comprehensive integration tests for the DataFusion Postg
 - **Shared catalog** - Tables created or written through one connection are visible to others
 - **Startup `TimeZone`** - A zone sent at startup (as JDBC does, via a raw client here since libpq rejects it) is reported and applied to that connection
 
+## Real driver tests (opt-in)
+
+`drivers/test_drivers.py` starts a disposable CLI on a free loopback port,
+creates a small typed table, and uses the unmodified PostgreSQL drivers:
+
+- SQLAlchemy 2 + psycopg 3: full `MetaData.reflect`, schema filtering, column
+  types and nullability, key/index discovery, binding and savepoint recovery.
+- pgJDBC: `DatabaseMetaData`, including type information, keys and indexes,
+  plus a reused server-prepared statement.
+- Npgsql: bootstrap type loading, `GetSchema` for tables and columns, and
+  both pooled reset paths (with and without prepared statements).
+- asyncpg: prepared statement types, binary rows, text arrays and pool reset.
+
+From the repository root, with `uv`, a JDK (17+), and the .NET 10 SDK:
+
+```bash
+cargo build --locked -p datafusion-postgres-cli
+export PGJDBC_JAR="$PWD/target/postgresql-42.7.15.jar"
+curl -4fsSL https://repo.maven.apache.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.jar -o "$PGJDBC_JAR"
+uv run --script tests-integration/drivers/test_drivers.py
+```
+
+Pass e.g. `Drivers.test_sqlalchemy` to run a single test without Java or .NET.
+Python and .NET dependencies are pinned in the scripts. This suite is separate
+from `test.sh` so the default integration tests do not require either SDK.
+
+These tests cover discovery and querying, not write transactions. Like the
+existing transaction hooks, savepoints track protocol state only and **do not
+undo writes**. The example table has no constraints or indexes. asyncpg's
+recursive type discovery for e.g. `int4[]` is not supported.
+
 ## Key Features Tested
 
 ### PostgreSQL Compatibility

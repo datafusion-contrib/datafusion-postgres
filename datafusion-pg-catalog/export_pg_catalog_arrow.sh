@@ -236,8 +236,9 @@ def pg_type_to_arrow_type(pg_type, is_nullable=True):
         'pg_dependencies': pa.string(),
         'pg_mcv_list': pa.string(),
         'anyarray': pa.string(),  # Store as string representation
-        'oidvector': pa.string(),  # Store as string
-        'int2vector': pa.string(),  # Store as string
+        '_int2': pa.list_(pa.int16()),
+        'int2vector': pa.list_(pa.int16()),
+        'oidvector': pa.list_(pa.int32()),
     }
 
     arrow_type = type_mapping.get(pg_type, pa.string())
@@ -380,7 +381,8 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
                 c.data_type,
                 c.is_nullable,
                 c.column_default,
-                pgd.description as column_comment
+                pgd.description as column_comment,
+                c.udt_name
             FROM information_schema.columns c
             LEFT JOIN pg_catalog.pg_description pgd ON
                 pgd.objoid = (
@@ -393,7 +395,14 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
             ORDER BY c.ordinal_position
         """, (schema_name, table_name))
 
-        columns = cur.fetchall()
+        # information_schema reports these vectors as ARRAY. Preserve their
+        # element types for index and constraint discovery.
+        columns = [
+            (name, udt if table_name in ('pg_index', 'pg_constraint') and
+             udt in ('_int2', 'int2vector', 'oidvector') else dtype,
+             nullable, default, comment)
+            for name, dtype, nullable, default, comment, udt in cur.fetchall()
+        ]
         if not columns:
             print(f"No columns found for {schema_name}.{table_name}")
             return False
@@ -430,8 +439,10 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
         # Fetch all data. Columns are selected verbatim; reg* oid-alias columns
         # keep their Postgres display (name) form, matching their stored Arrow
         # string type (see select_expr / pg_type_to_arrow_type).
+        # psycopg2 decodes ordinary arrays as lists, but not internal vectors.
+        vector_casts = {'int2vector': '::smallint[]', 'oidvector': '::oid[]'}
         select_cols = ", ".join(
-            select_expr(name, dtype)
+            select_expr(name, dtype) + vector_casts.get(dtype, '')
             for (name, dtype, _, _, _) in columns
         )
         cur.execute(f'SELECT {select_cols} FROM {schema_name}."{table_name}"')
@@ -450,7 +461,9 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
             for i, field in enumerate(arrow_fields):
                 # Create Arrow array
                 try:
-                    if isinstance(field.type, pa.UuidType):
+                    if pa.types.is_list(field.type):
+                        col_values = [row[i] for row in rows]
+                    elif isinstance(field.type, pa.UuidType):
                         col_values = [_to_uuid_bytes(row[i]) for row in rows]
                     else:
                         col_values = [convert_value(row[i], field.type) for row in rows]
