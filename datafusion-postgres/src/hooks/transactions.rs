@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::common::ParamValues;
@@ -19,6 +19,11 @@ use crate::hooks::HookClient;
 /// with reasonable return values.
 #[derive(Debug)]
 pub struct TransactionStatementHook;
+
+// Like BEGIN/ROLLBACK, this tracks protocol state, not changes to tables.
+// psycopg uses nested savepoints for read-only type discovery.
+#[derive(Default)]
+struct Savepoints(Mutex<Vec<String>>);
 
 #[async_trait]
 impl QueryHook for TransactionStatementHook {
@@ -63,6 +68,8 @@ impl QueryHook for TransactionStatementHook {
             stmt,
             Statement::StartTransaction { .. }
                 | Statement::Commit { .. }
+                | Statement::Savepoint { .. }
+                | Statement::ReleaseSavepoint { .. }
                 | Statement::Rollback { .. }
         ) {
             // Return a dummy plan for transaction commands - they'll be handled by transaction handler
@@ -97,7 +104,66 @@ async fn try_respond_transaction_statements<C>(
 where
     C: ClientInfo + Send + Sync + ?Sized,
 {
+    if matches!(
+        stmt,
+        Statement::Commit { .. }
+            | Statement::Rollback {
+                savepoint: None,
+                ..
+            }
+    ) && let Some(points) = client.session_extensions().get::<Savepoints>()
+    {
+        points.0.lock().unwrap().clear();
+    }
     match stmt {
+        Statement::Savepoint { name }
+        | Statement::ReleaseSavepoint { name }
+        | Statement::Rollback {
+            savepoint: Some(name),
+            ..
+        } => {
+            let error = |code: &str, message: String| {
+                PgWireError::UserError(Box::new(pgwire::error::ErrorInfo::new(
+                    "ERROR".into(),
+                    code.into(),
+                    message,
+                )))
+            };
+            if client.transaction_status() == TransactionStatus::Idle {
+                return Err(error(
+                    "25P01",
+                    "savepoints can only be used in transaction blocks".into(),
+                ));
+            }
+            let rollback = matches!(stmt, Statement::Rollback { .. });
+            if !rollback && client.transaction_status() == TransactionStatus::Error {
+                return Err(error("25P02", "current transaction is aborted".into()));
+            }
+            let name = if name.quote_style.is_none() {
+                name.value.to_ascii_lowercase()
+            } else {
+                name.value.clone()
+            };
+            let points = client
+                .session_extensions()
+                .get_or_insert_with(Savepoints::default);
+            let mut stack = points.0.lock().unwrap();
+            if matches!(stmt, Statement::Savepoint { .. }) {
+                stack.push(name);
+                return Ok(Some(Response::Execution(Tag::new("SAVEPOINT"))));
+            }
+            let index = stack
+                .iter()
+                .rposition(|n| n == &name)
+                .ok_or_else(|| error("3B001", format!("savepoint \"{name}\" does not exist")))?;
+            if rollback {
+                stack.truncate(index + 1);
+                Ok(Some(Response::TransactionStart(Tag::new("ROLLBACK"))))
+            } else {
+                stack.truncate(index);
+                Ok(Some(Response::Execution(Tag::new("RELEASE"))))
+            }
+        }
         Statement::StartTransaction { .. } => {
             match client.transaction_status() {
                 TransactionStatus::Idle => Ok(Some(Response::TransactionStart(Tag::new("BEGIN")))),

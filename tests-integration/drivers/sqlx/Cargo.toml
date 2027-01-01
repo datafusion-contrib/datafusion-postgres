@@ -1,0 +1,13 @@
+[package]
+name = "sqlx-driver-test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep client-only dependencies out of the server workspace.
+[workspace]
+
+[dependencies]
+sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "runtime-tokio", "json", "uuid", "chrono", "rust_decimal"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+serde_json = "1"

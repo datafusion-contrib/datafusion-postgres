@@ -4,12 +4,9 @@
 //! are stored as `integer` (Arrow `Int32`) but are semantically *object
 //! identifiers* that clients frequently compare against *string* literals
 //! (`WHERE relnamespace = 'public'`, `WHERE atttypid = 'int4'`). DataFusion has
-//! no notion of "oid"; it silently coerces such comparisons the wrong way and
-//! returns empty results (see the `oid_string_coercion` analyzer rule).
-//!
-//! To fix that, oid / oid-alias columns are annotated here with Field metadata,
-//! which survives into the logical plan schema and is readable via
-//! [`datafusion::common::ExprSchema::metadata`].
+//! no notion of "oid". Field metadata lets the namespace expression planner
+//! distinguish namespace OIDs from ordinary integers, and lets the wire layer
+//! report the corresponding PostgreSQL types.
 
 use std::collections::HashMap;
 
