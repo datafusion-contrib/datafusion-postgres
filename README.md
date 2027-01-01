@@ -169,9 +169,21 @@ against a live CLI with `pg_catalog` and `information_schema` enabled.
 | SQLx 0.9 (Rust) | Statement metadata, prepared queries and pool reuse |
 | pgx 5 (Go) | Parameter and result OIDs, prepared queries and pool reuse |
 
+### BI tools
+
+| Tool | Tested operations |
+|---|---|
+| Apache Superset 6.1 | Schema and table listing, dataset creation through SQLAlchemy reflection, chart query generation, SQL Lab, joins with date filters |
+| Power BI (issue #218 trace, via Npgsql) | Type loading, navigator table/column/key discovery with `DISCARD ALL` between requests, preview and full load |
+
+Power BI Desktop only runs on Windows, so its test replays the exact query
+trace from issue #218 through Npgsql, the driver Power BI uses. See
+[BI tool tests](tests-integration/README.md#bi-tool-tests).
+
 All six tests bind and read back decimals, timestamps, UUIDs, JSON and integer
-arrays. The sample table has no keys or indexes. User index definitions are
-not available.
+arrays. Primary key and unique constraints are reported from DataFusion's own
+metadata; there are no foreign keys or user-defined indexes. `SERIAL` columns
+are created as integer columns without automatic numbering.
 
 ## Example Usage
 

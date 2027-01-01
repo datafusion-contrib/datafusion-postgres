@@ -998,6 +998,45 @@ impl SqlStatementRewriteRule for RemoveSubqueryFromProjection {
     }
 }
 
+/// PostgreSQL's serial columns: `SERIAL`, `SMALLSERIAL` and `BIGSERIAL` are
+/// shorthand for an integer column backed by a sequence that fills it in when
+/// no value is given. BI tools export schemas with them (issue #218's table
+/// uses `id SERIAL PRIMARY KEY`), and DataFusion rejects the type outright.
+///
+/// Rewrite each to its storage type so the table can be created and read.
+/// DataFusion has no sequences, and its identity columns do not generate
+/// values either, so automatic numbering is not emulated: an insert must name
+/// the column, which is what tools reading an existing table never need to do.
+#[derive(Debug)]
+pub struct SerialToInteger;
+
+impl SqlStatementRewriteRule for SerialToInteger {
+    fn rewrite(&self, mut s: Statement) -> Statement {
+        if let Statement::CreateTable(create) = &mut s {
+            for column in &mut create.columns {
+                let serial = match &column.data_type {
+                    DataType::Custom(name, args) if args.is_empty() => match name.0.as_slice() {
+                        [ObjectNamePart::Identifier(ident)] if ident.quote_style.is_none() => {
+                            match ident.value.to_ascii_uppercase().as_str() {
+                                "SMALLSERIAL" | "SERIAL2" => Some(DataType::SmallInt(None)),
+                                "SERIAL" | "SERIAL4" => Some(DataType::Int(None)),
+                                "BIGSERIAL" | "SERIAL8" => Some(DataType::BigInt(None)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(integer) = serial {
+                    column.data_type = integer;
+                }
+            }
+        }
+        s
+    }
+}
+
 /// `select version()` should return column named `version` not `version()`
 #[derive(Debug)]
 pub struct FixVersionColumnName;

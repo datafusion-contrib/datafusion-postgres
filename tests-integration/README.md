@@ -82,6 +82,31 @@ undo writes**. The example table has no constraints or indexes. PostgreSQL
 JIT is always off; `set_config` can disable or reset `jit`, not enable it or
 change arbitrary session settings.
 
+## BI tool tests
+
+`bi/run.py` exercises real BI tools against a disposable CLI:
+
+- **Superset 6.1** runs as the real application with its own metadata
+  database. The test drives its public REST API: registering the server as a
+  database (which connects through Superset's SQLAlchemy 1.4 + psycopg2
+  engine), listing schemas and tables, creating a dataset (full `Table`
+  reflection), and running the SQL Superset generates for a chart, in SQL Lab,
+  and a join with a `TO_DATE` filter.
+- **Power BI**: Desktop is Windows-only, so this replays the exact query trace
+  from issue #218 through Npgsql, the driver Power BI uses, including the
+  `DISCARD ALL` resets it issues between requests.
+
+```bash
+cargo build --locked -p datafusion-postgres-cli
+uv run --script tests-integration/bi/run.py
+```
+
+Run `BiTools.test_superset` or `BiTools.test_power_bi_trace` for one half.
+Superset is installed from its own release's `requirements/base.txt` because
+the `apache-superset` wheel under-declares its dependencies; `SUPERSET_PYTHON`
+selects that interpreter. The runner starts its own CLI for the Power BI
+replay; the Superset test starts its own.
+
 ## Key Features Tested
 
 ### PostgreSQL Compatibility

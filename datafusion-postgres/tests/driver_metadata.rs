@@ -221,3 +221,83 @@ async fn information_schema_exposes_live_postgres_types_and_one_based_positions(
         ]
     );
 }
+
+#[tokio::test]
+async fn datetime_templates_follow_postgres_syntax() {
+    let service = setup_handlers();
+    let mut client = MockClient::new();
+    // Expected values recorded from PostgreSQL 18.4. DataFusion's own to_char,
+    // to_date and to_timestamp take chrono `%Y` patterns, so before this
+    // change the first query returned the literal text `YYYY-MM-DD` and the
+    // second failed to parse.
+    let mut responses = SimpleQueryHandler::do_query(
+        &service,
+        &mut client,
+        "SELECT to_char(date '2025-01-02', 'YYYY-MM-DD'), \
+                to_char(timestamp '2025-01-02 13:04:05', 'DD Mon YYYY HH12:MI AM'), \
+                to_char(date '2025-01-02', '%Y/%m/%d'); \
+         SELECT to_date('02/01/2025', 'DD/MM/YYYY')::text, \
+                to_date('January 2, 2025', 'Month DD, YYYY')::text, \
+                to_timestamp('2025-01-02 01:04:05 PM', 'YYYY-MM-DD HH12:MI:SS PM')::text; \
+         SELECT to_char(date '2025-01-02', NULL), to_date(NULL, 'YYYY-MM-DD'), \
+                to_date('2025-01-02', NULL); \
+         SELECT to_char(date '2025-01-02', 'DDth'), to_char(date '2025-01-02', 'RM'), \
+                to_char(date '2025-01-02', 'W'), to_char(date '2025-01-08', 'W')",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        row_texts(responses.pop().unwrap()).await,
+        vec![vec![
+            Some("02nd".into()),
+            Some("I   ".into()),
+            Some("1".into()),
+            Some("2".into()),
+        ]]
+    );
+    assert_eq!(
+        row_texts(responses.pop().unwrap()).await,
+        vec![vec![None, None, None]]
+    );
+    assert_eq!(
+        row_texts(responses.pop().unwrap()).await,
+        vec![vec![
+            Some("2025-01-02".into()),
+            Some("2025-01-02".into()),
+            // to_timestamp returns timestamptz, rendered like every other
+            // timestamptz value the server emits.
+            Some("2025-01-02T13:04:05Z".into()),
+        ]]
+    );
+    assert_eq!(
+        row_texts(responses.pop().unwrap()).await,
+        vec![vec![
+            Some("2025-01-02".into()),
+            Some("02 Jan 2025 01:04 PM".into()),
+            // A chrono pattern still goes to DataFusion's own to_char.
+            Some("2025/01/02".into()),
+        ]]
+    );
+
+    // An unknown keyword is an error naming it, as in PostgreSQL. Over the
+    // simple query protocol the failure surfaces while streaming rows.
+    let mut responses = SimpleQueryHandler::do_query(
+        &service,
+        &mut client,
+        "SELECT to_char(date '2025-01-02', 'YYYY-BOGUS')",
+    )
+    .await
+    .unwrap();
+    let pgwire::api::results::Response::Query(mut query) = responses.pop().unwrap() else {
+        panic!("expected a query response");
+    };
+    use futures::StreamExt;
+    let err = query
+        .data_rows()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("BOGUS"), "{err}");
+}

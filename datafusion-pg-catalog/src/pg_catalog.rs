@@ -26,10 +26,12 @@ use crate::pg_catalog::context::PgCatalogContextProvider;
 use crate::pg_catalog::empty_table::EmptyTable;
 
 mod columns;
+mod constraints;
 mod like_escape;
 mod type_lookup;
 
 pub mod array_bounds_udf;
+pub mod boolean_literal;
 pub mod catalog_info;
 pub mod context;
 pub mod current_setting;
@@ -44,6 +46,7 @@ pub mod oid_type_planner;
 pub mod pg_attribute;
 pub mod pg_class;
 pub mod pg_database;
+pub mod pg_datetime;
 pub mod pg_get_expr_udf;
 pub mod pg_namespace;
 pub mod pg_replication_slot;
@@ -51,6 +54,7 @@ pub mod pg_roles;
 pub mod pg_settings;
 pub mod pg_stat_gssapi;
 pub mod pg_tables;
+pub mod pg_template;
 pub mod pg_views;
 #[cfg(feature = "pgvector")]
 pub mod pgvector;
@@ -1050,6 +1054,7 @@ where
     session_context.register_udf(create_current_schemas_udf());
     session_context.register_udf(current_setting::udf());
     session_context.register_udf(current_setting::set_config());
+    pg_datetime::register(session_context);
     //    session_context.register_udf(create_version_udf());
     session_context.register_udf(create_pg_get_userbyid_udf());
     session_context.register_udf(has_privilege_udf::create_has_privilege_udf(
@@ -1142,14 +1147,18 @@ where
     // The session may expose multiple catalogs, all sharing these planners.
     {
         use datafusion::logical_expr::registry::FunctionRegistry;
+        // Take the catalog list before locking the state for writing:
+        // `SessionContext::state()` reads the same lock.
+        let catalog_list = session_context.state().catalog_list().clone();
         let state = session_context.state_ref();
         let mut state = state.write();
         if state
             .config()
-            .get_extension::<columns::ColumnsPlanner>()
+            .get_extension::<Arc<columns::ColumnsPlanner>>()
             .is_none()
         {
-            let columns = Arc::new(columns::ColumnsPlanner);
+            let columns = Arc::new(columns::ColumnsPlanner::new(catalog_list));
+            state.register_expr_planner(Arc::new(boolean_literal::BooleanLiteralPlanner))?;
             state.register_expr_planner(Arc::new(type_lookup::RegprocPlanner::new(
                 &static_tables.pg_proc,
             )))?;

@@ -17,6 +17,7 @@ use super::rules::RecursiveLookup;
 use super::rules::RemoveSubqueryFromProjection;
 use super::rules::RewritePgCatalogOperator;
 use super::rules::RewriteRegCastToSubquery;
+use super::rules::SerialToInteger;
 use super::rules::SqlStatementRewriteRule;
 use super::rules::StripCallableQualifier;
 use super::rules::StripCollate;
@@ -195,6 +196,7 @@ impl PostgresCompatibilityParser {
             Arc::new(AliasDuplicatedProjectionRewrite),
             Arc::new(PrependUnqualifiedPgTableName),
             Arc::new(StripCallableQualifier),
+            Arc::new(SerialToInteger),
             Arc::new(FixArrayLiteral),
             Arc::new(CurrentSchemaToFunctionCall),
             Arc::new(StripCollate),

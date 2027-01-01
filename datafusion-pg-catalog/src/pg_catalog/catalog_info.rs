@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::datatypes::SchemaRef, catalog::CatalogProviderList, datasource::TableType,
-    error::DataFusionError,
+    arrow::datatypes::SchemaRef, catalog::CatalogProviderList, common::Constraints,
+    datasource::TableType, error::DataFusionError,
 };
 
 /// Define the interface for retrieve catalog data for pg_catalog tables
@@ -36,6 +36,15 @@ pub trait CatalogInfo: Clone + Send + Sync + Debug + 'static {
         schema_name: &str,
         table_name: &str,
     ) -> Result<Option<TableType>, DataFusionError>;
+
+    /// The table's declared primary-key and unique constraints, or `None`
+    /// when the table does not exist.
+    async fn table_constraints(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<Option<Constraints>, DataFusionError>;
 }
 
 #[async_trait]
@@ -93,6 +102,24 @@ impl CatalogInfo for Arc<dyn CatalogProviderList> {
             Ok(table_type)
         } else {
             Ok(None)
+        }
+    }
+
+    async fn table_constraints(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<Option<Constraints>, DataFusionError> {
+        let schema = self
+            .catalog(catalog_name)
+            .and_then(|c| c.schema(schema_name));
+        match schema {
+            Some(schema) => Ok(schema
+                .table(table_name)
+                .await?
+                .and_then(|t| t.constraints().cloned())),
+            None => Ok(None),
         }
     }
 }

@@ -65,7 +65,7 @@ implementation strategy in DataFusion.
 | [Bit String](#functions-bitstring) | 9 | 6 | 0 | 0 | 0 | 0 | 0+3 | 3 |
 | [Pattern Matching](#functions-matching) | 15 | 7 | 2 | 0 | 2 | 0 | 3+2 | 0 |
 | [Data Type Formatting](#functions-formatting) | 10 | 3 | 0 | 0 | 7 | 0 | 0+0 | 0 |
-| [Date/Time](#functions-datetime) | 33 | 11 | 4 | 0 | 17 | 0 | 0+1 | 0 |
+| [Date/Time](#functions-datetime) | 33 | 8 | 7 | 0 | 17 | 0 | 0+1 | 0 |
 | [Enum Support](#functions-enum) | 3 | 0 | 0 | 0 | 0 | 0 | 0+0 | 3 |
 | [Geometric](#functions-geometry) | 23 | 1 | 0 | 0 | 0 | 0 | 0+0 | 22 |
 | [Network Address](#functions-net) | 14 | 1 | 0 | 0 | 0 | 0 | 0+0 | 13 |
@@ -85,7 +85,7 @@ implementation strategy in DataFusion.
 | [System Administration](#functions-admin) | 105 | 0 | 3 | 0 | 4 | 0 | 0+0 | 98 |
 | [Trigger](#functions-trigger) | 3 | 0 | 0 | 0 | 0 | 0 | 0+0 | 3 |
 | [Event Trigger](#functions-event-triggers) | 5 | 0 | 0 | 0 | 0 | 0 | 0+0 | 5 |
-| **TOTAL** | **768** | **198** | **62** | **4** | **65** | **63** | **21** | **371** |
+| **TOTAL** | **768** | **195** | **65** | **4** | **65** | **63** | **21** | **371** |
 
 ---
 
@@ -359,13 +359,13 @@ implementation strategy in DataFusion.
 |---|:---:|:---:|:---:|---:|---|---|
 | `extract(dow from ...)` | fn | 🚧 | P2 | 0 | — |  |
 | `extract(isodow from ...)` | fn | 🚧 | P2 | 0 | — |  |
-| `to_char` | fn | ✅ | — | 8 | format timestamp with time zone to text | PG numeric templates differ from DataFusion's. Native DataFusion. DataFusion supports timestamp formats; PG numeric templates differ. |
+| `to_char` | fn | 🔧 | — | 8 | format timestamp with time zone to text | In datafusion-pg-catalog: PostgreSQL templates (`YYYY-MM-DD`, `HH24:MI:SS`, `FM`, `TH`, `RM`, ...), verified against PostgreSQL 18. chrono `%`-patterns still go to DataFusion's function. |
 | `to_char(..., 'd')` | fn | 🚧 | P2 | 0 | — |  |
 | `to_char(..., 'id')` | fn | 🚧 | P2 | 0 | — |  |
 | `to_char(interval)` | fn | 🚧 | P2 | 0 | — |  |
-| `to_date` | fn | ✅ | — | 1 | convert text to date | Native DataFusion |
+| `to_date` | fn | 🔧 | — | 1 | convert text to date | In datafusion-pg-catalog: PostgreSQL templates. DataFusion's own `to_date` rejects `YYYY-MM-DD`. |
 | `to_number` | fn | 🚧 | P2 | 1 | convert text to numeric | PG numeric-template parser. |
-| `to_timestamp` | fn | ✅ | — | 2 | convert text to timestamp with time zone | Native DataFusion |
+| `to_timestamp` | fn | 🔧 | — | 2 | convert text to timestamp with time zone | In datafusion-pg-catalog: PostgreSQL templates. Returns `timestamptz`. |
 | `to_timestamp(double precision)` | fn | 🚧 | P2 | 0 | — |  |
 
 ## Date/Time Functions and Operators
@@ -405,7 +405,7 @@ implementation strategy in DataFusion.
 | `timezone` | fn | 🚧 | P2 | 9 | adjust time with time zone to new zone |  |
 | `to_char(...,
         'd')` | fn | 🚧 | P2 | 0 | — |  |
-| `to_timestamp` | fn | ✅ | — | 2 | convert text to timestamp with time zone | Native DataFusion |
+| `to_timestamp` | fn | 🔧 | — | 2 | convert text to timestamp with time zone | In datafusion-pg-catalog: PostgreSQL templates. Returns `timestamptz`. |
 | `transaction_timestamp` | fn | 🚧 | P2 | 1 | current transaction time |  |
 | `trunc` | fn | ✅ | — | 5 | value truncated to 'scale' of zero | PG 2-arg form: `trunc(x, n)`. Native DataFusion. Same 2-arg concern as round. |
 
@@ -629,7 +629,7 @@ implementation strategy in DataFusion.
 | `row_to_json` | fn | ❌ | P4 | 2 | map row to json with optional pretty printing | Blocked: no JSON/JSONB type in DataFusion. |
 | `to_json` | fn | ❌ | P4 | 1 | map input to json | Blocked: no JSON type. |
 | `to_jsonb` | fn | ❌ | P4 | 1 | map input to jsonb | Blocked: no JSON type. |
-| `to_timestamp` | fn | ✅ | — | 2 | convert text to timestamp with time zone | Native DataFusion |
+| `to_timestamp` | fn | 🔧 | — | 2 | convert text to timestamp with time zone | In datafusion-pg-catalog: PostgreSQL templates. Returns `timestamptz`. |
 
 ## Sequence Manipulation Functions
 
