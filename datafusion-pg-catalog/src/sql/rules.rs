@@ -5,6 +5,9 @@ use std::ops::ControlFlow;
 
 use crate::pg_catalog::PG_CATALOG_TABLES;
 
+mod recursive_lookup;
+pub use recursive_lookup::RecursiveLookup;
+
 use datafusion::sql::sqlparser::ast::Array;
 use datafusion::sql::sqlparser::ast::ArrayElemTypeDef;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
@@ -12,6 +15,9 @@ use datafusion::sql::sqlparser::ast::CastKind;
 use datafusion::sql::sqlparser::ast::DataType;
 use datafusion::sql::sqlparser::ast::Expr;
 use datafusion::sql::sqlparser::ast::Function;
+use datafusion::sql::sqlparser::ast::FunctionArg;
+use datafusion::sql::sqlparser::ast::FunctionArgExpr;
+use datafusion::sql::sqlparser::ast::FunctionArgumentClause;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
 use datafusion::sql::sqlparser::ast::Ident;
@@ -373,13 +379,25 @@ impl SqlStatementRewriteRule for StripCallableQualifier {
 #[derive(Debug)]
 pub struct CurrentSchemaToFunctionCall;
 
-fn empty_function_call(name: &str) -> Expr {
+fn function_call(name: &str, args: Vec<Expr>) -> Expr {
+    function_call_with_clauses(name, args, vec![])
+}
+
+fn function_call_with_clauses(
+    name: &str,
+    args: Vec<Expr>,
+    clauses: Vec<FunctionArgumentClause>,
+) -> Expr {
+    use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr};
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::new(name)]),
         args: FunctionArguments::List(FunctionArgumentList {
-            args: vec![],
+            args: args
+                .into_iter()
+                .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+                .collect(),
             duplicate_treatment: None,
-            clauses: vec![],
+            clauses,
         }),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
@@ -400,7 +418,7 @@ impl VisitorMut for CurrentSchemaToFunctionCallVisitor {
             && ident.quote_style.is_none()
             && ident.value.eq_ignore_ascii_case("current_schema")
         {
-            *expr = empty_function_call("current_schema");
+            *expr = function_call("current_schema", vec![]);
         }
 
         ControlFlow::Continue(())
@@ -413,6 +431,104 @@ impl SqlStatementRewriteRule for CurrentSchemaToFunctionCall {
 
         let _ = s.visit(&mut visitor);
         s
+    }
+}
+
+/// Lower PostgreSQL expression forms to DataFusion equivalents. These
+/// transformations are independent of the surrounding query and table names.
+#[derive(Debug)]
+pub struct PostgresExpressions;
+
+impl SqlStatementRewriteRule for PostgresExpressions {
+    fn rewrite(&self, mut s: Statement) -> Statement {
+        let _ = s.visit(&mut PostgresExpressions);
+        s
+    }
+}
+
+impl VisitorMut for PostgresExpressions {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        use datafusion::sql::sqlparser::ast::{
+            AccessExpr, FunctionArg::Unnamed, FunctionArgExpr::Expr as Arg, Subscript,
+        };
+        let string = |s: &str| Expr::Value(Value::SingleQuotedString(s.into()).with_empty_span());
+        let one = || Expr::Value(Value::Number("1".into(), false).with_empty_span());
+        let subscripts = |array: Expr, dim: Expr| {
+            let upper = function_call("array_upper", vec![array, dim]);
+            // generate_series is bigint in DataFusion; PostgreSQL subscripts are int4.
+            Expr::Cast {
+                kind: CastKind::Cast,
+                expr: Box::new(function_call(
+                    "unnest",
+                    vec![function_call("generate_series", vec![one(), upper])],
+                )),
+                data_type: DataType::Int(None),
+                format: None,
+            }
+        };
+        match expr {
+            // PostgreSQL (record).field is DataFusion (record)['field'].
+            Expr::CompoundFieldAccess { root, access_chain }
+                if matches!(root.as_ref(), Expr::Nested(_)) =>
+            {
+                for access in access_chain {
+                    if let AccessExpr::Dot(Expr::Identifier(id)) = access {
+                        let name = if id.quote_style.is_none() {
+                            id.value.to_ascii_lowercase()
+                        } else {
+                            id.value.clone()
+                        };
+                        *access = AccessExpr::Subscript(Subscript::Index {
+                            index: string(&name),
+                        });
+                    }
+                }
+            }
+            Expr::Function(f)
+                if let FunctionArguments::List(args) = &f.args
+                    && let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice()
+                    && id.quote_style.is_none() =>
+            {
+                match (id.value.to_ascii_lowercase().as_str(), args.args.as_slice()) {
+                    ("generate_subscripts", [Unnamed(Arg(array)), Unnamed(Arg(dim))]) => {
+                        *expr = subscripts(array.clone(), dim.clone());
+                    }
+                    // Both unnests run in lockstep in a SELECT projection.
+                    ("_pg_expandarray", [Unnamed(Arg(array))]) => {
+                        *expr = function_call(
+                            "named_struct",
+                            vec![
+                                string("x"),
+                                function_call("unnest", vec![array.clone()]),
+                                string("n"),
+                                subscripts(array.clone(), one()),
+                            ],
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Like {
+                pattern,
+                escape_char,
+                ..
+            }
+            | Expr::ILike {
+                pattern,
+                escape_char,
+                ..
+            } if let Some(escape) = escape_char.as_ref()
+                && !matches!(escape.as_ref(), Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) if s == "\\") =>
+            {
+                **pattern =
+                    function_call("like_escape", vec![(**pattern).clone(), (**escape).clone()]);
+                *escape_char = None;
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -581,10 +697,9 @@ impl SqlStatementRewriteRule for RewritePgCatalogOperator {
 ///
 /// Because the SQL layer has no schema, this rule can only resolve casts that
 /// *explicitly* name an oid-alias type. The **implicit** form
-/// `oid_col = 'public'` (bare string vs an oid column) is not recognized here
-/// -- there's no cast in the AST to key off. Resolving that would require
-/// schema awareness (an analyzer rule + a catalog provider). In practice the
-/// only client query affected is blacklisted.
+/// `oid_col = 'public'` is not recognized here -- there's no cast in the AST
+/// to key off. `setup_pg_catalog` registers a schema-aware expression planner
+/// for implicit namespace comparisons instead.
 #[derive(Debug)]
 pub struct RewriteRegCastToSubquery {
     /// Pre-parsed `(kind -> query template)` map. Each template contains a
@@ -742,6 +857,16 @@ impl VisitorMut for RewriteRegCastToSubqueryVisitor<'_> {
             *expr = if let Some(lit) = Self::numeric_string_to_literal(operand) {
                 lit
             } else {
+                // pg_proc.proname stores an unqualified name.
+                if Self::normalize_type_name(data_type) == "regproc"
+                    && let Expr::Value(ValueWithSpan {
+                        value: Value::SingleQuotedString(name),
+                        ..
+                    }) = operand.as_mut()
+                    && let Some(bare) = name.strip_prefix("pg_catalog.")
+                {
+                    *name = bare.to_owned();
+                }
                 Self::create_subquery(template, operand)
             };
         }
@@ -871,6 +996,82 @@ impl SqlStatementRewriteRule for RemoveSubqueryFromProjection {
         let mut visitor = RemoveSubqueryFromProjectionVisitor;
         let _ = s.visit(&mut visitor);
 
+        s
+    }
+}
+
+/// A function applied to a subquery, `fn(SELECT ...)`, which sqlparser keeps as
+/// a dedicated `FunctionArguments::Subquery`. DataFusion's planner only reads
+/// `FunctionArguments::List` and otherwise plans the call with no arguments,
+/// silently dropping the subquery: `ARRAY(SELECT oid FROM pg_type)` became
+/// `array()`. Rewrite it as the equivalent `fn((SELECT ...))`, a one-item
+/// argument list holding a scalar subquery, which DataFusion plans normally.
+/// This is how PostgreSQL's `ARRAY(subquery)` and `XMLAGG(subquery)` are
+/// written, and it is the form pgAdmin's object tree depends on (#178).
+#[derive(Debug)]
+pub struct SubqueryFunctionArgument;
+
+impl SqlStatementRewriteRule for SubqueryFunctionArgument {
+    fn rewrite(&self, mut s: Statement) -> Statement {
+        let _ = s.visit(&mut SubqueryFunctionArgument);
+        s
+    }
+}
+
+impl VisitorMut for SubqueryFunctionArgument {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(f) = expr
+            && let FunctionArguments::Subquery(query) = &f.args
+        {
+            f.args = FunctionArguments::List(FunctionArgumentList {
+                args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Subquery(
+                    query.clone(),
+                )))],
+                duplicate_treatment: None,
+                clauses: vec![],
+            });
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// PostgreSQL's serial columns: `SERIAL`, `SMALLSERIAL` and `BIGSERIAL` are
+/// shorthand for an integer column backed by a sequence that fills it in when
+/// no value is given. BI tools export schemas with them (issue #218's table
+/// uses `id SERIAL PRIMARY KEY`), and DataFusion rejects the type outright.
+///
+/// Rewrite each to its storage type so the table can be created and read.
+/// DataFusion has no sequences, and its identity columns do not generate
+/// values either, so automatic numbering is not emulated: an insert must name
+/// the column, which is what tools reading an existing table never need to do.
+#[derive(Debug)]
+pub struct SerialToInteger;
+
+impl SqlStatementRewriteRule for SerialToInteger {
+    fn rewrite(&self, mut s: Statement) -> Statement {
+        if let Statement::CreateTable(create) = &mut s {
+            for column in &mut create.columns {
+                let serial = match &column.data_type {
+                    DataType::Custom(name, args) if args.is_empty() => match name.0.as_slice() {
+                        [ObjectNamePart::Identifier(ident)] if ident.quote_style.is_none() => {
+                            match ident.value.to_ascii_uppercase().as_str() {
+                                "SMALLSERIAL" | "SERIAL2" => Some(DataType::SmallInt(None)),
+                                "SERIAL" | "SERIAL4" => Some(DataType::Int(None)),
+                                "BIGSERIAL" | "SERIAL8" => Some(DataType::BigInt(None)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(integer) = serial {
+                    column.data_type = integer;
+                }
+            }
+        }
         s
     }
 }

@@ -24,7 +24,7 @@ pub(crate) fn format_type_impl(args: &[ColumnarValue]) -> Result<ColumnarValue, 
 }
 
 /// Format PostgreSQL type based on OID and type modifier
-fn format_postgres_type(type_oid: i32, typemod: i32) -> String {
+pub(super) fn format_postgres_type(type_oid: i32, typemod: i32) -> String {
     match type_oid {
         // Core types
         16 => "boolean".to_string(),

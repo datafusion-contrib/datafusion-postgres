@@ -1,0 +1,6 @@
+# Superset's own `postgres` extra pins psycopg2-binary==2.9.9. `rich` and
+# `waitress` are used by the CLI/WSGI server but not declared by the wheel.
+apache-superset[postgres]==6.1.0
+psycopg2-binary==2.9.9
+rich
+waitress

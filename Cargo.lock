@@ -1599,6 +1599,7 @@ dependencies = [
  "arrow-pg",
  "arrow-schema",
  "async-trait",
+ "chrono",
  "criterion",
  "datafusion",
  "env_logger",

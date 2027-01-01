@@ -217,10 +217,20 @@ pub async fn test_psql_startup_sql() {
     let mut client = MockClient::new();
 
     for query in PSQL_QUERIES {
-        SimpleQueryHandler::do_query(&service, &mut client, query)
+        let responses = SimpleQueryHandler::do_query(&service, &mut client, query)
             .await
             .unwrap_or_else(|e| {
                 panic!("failed to run sql:\n--------------\n {query}\n--------------\n{e}")
             });
+        if query.contains("pg_catalog.pg_statistic_ext") {
+            // The real catalog is empty, but has an int2 statistics target.
+            // A synthetic NULL::TEXT result would pass a row-count check.
+            let pgwire::api::results::Response::Query(result) = &responses[0] else {
+                panic!("expected statistics query result");
+            };
+            let fields = result.row_schema();
+            assert_eq!(fields[5].datatype(), &pgwire::api::Type::BOOL);
+            assert_eq!(fields[8].datatype(), &pgwire::api::Type::INT2);
+        }
     }
 }

@@ -65,7 +65,7 @@ implementation strategy in DataFusion.
 | [Bit String](#functions-bitstring) | 9 | 6 | 0 | 0 | 0 | 0 | 0+3 | 3 |
 | [Pattern Matching](#functions-matching) | 15 | 7 | 2 | 0 | 2 | 0 | 3+2 | 0 |
 | [Data Type Formatting](#functions-formatting) | 10 | 3 | 0 | 0 | 7 | 0 | 0+0 | 0 |
-| [Date/Time](#functions-datetime) | 33 | 11 | 4 | 0 | 17 | 0 | 0+1 | 0 |
+| [Date/Time](#functions-datetime) | 33 | 8 | 7 | 0 | 17 | 0 | 0+1 | 0 |
 | [Enum Support](#functions-enum) | 3 | 0 | 0 | 0 | 0 | 0 | 0+0 | 3 |
 | [Geometric](#functions-geometry) | 23 | 1 | 0 | 0 | 0 | 0 | 0+0 | 22 |
 | [Network Address](#functions-net) | 14 | 1 | 0 | 0 | 0 | 0 | 0+0 | 13 |
@@ -76,16 +76,16 @@ implementation strategy in DataFusion.
 | [Sequence Manipulation](#functions-sequence) | 4 | 0 | 0 | 0 | 0 | 0 | 0+0 | 4 |
 | [Array](#functions-array) | 23 | 16 | 2 | 0 | 5 | 0 | 0+0 | 0 |
 | [Range/Multirange](#functions-range) | 10 | 2 | 0 | 0 | 0 | 0 | 0+0 | 8 |
-| [Set Returning](#functions-srf) | 3 | 1 | 0 | 0 | 2 | 0 | 0+0 | 0 |
+| [Set Returning](#functions-srf) | 3 | 1 | 1 | 0 | 1 | 0 | 0+0 | 0 |
 | [Aggregate](#functions-aggregate) | 64 | 35 | 0 | 2 | 0 | 6 | 0+0 | 21 |
 | [Window](#functions-window) | 11 | 11 | 0 | 0 | 0 | 0 | 0+0 | 0 |
 | [Merge Support](#functions-merge-support) | 1 | 0 | 0 | 0 | 0 | 0 | 0+0 | 1 |
 | [Statistics Information](#functions-statistics) | 1 | 0 | 0 | 0 | 0 | 0 | 0+0 | 1 |
-| [System Information](#functions-info) | 143 | 1 | 16 | 1 | 8 | 54 | 0+0 | 63 |
-| [System Administration](#functions-admin) | 105 | 0 | 2 | 0 | 5 | 0 | 0+0 | 98 |
+| [System Information](#functions-info) | 143 | 1 | 18 | 1 | 8 | 52 | 0+0 | 63 |
+| [System Administration](#functions-admin) | 105 | 0 | 3 | 0 | 4 | 0 | 0+0 | 98 |
 | [Trigger](#functions-trigger) | 3 | 0 | 0 | 0 | 0 | 0 | 0+0 | 3 |
 | [Event Trigger](#functions-event-triggers) | 5 | 0 | 0 | 0 | 0 | 0 | 0+0 | 5 |
-| **TOTAL** | **768** | **198** | **58** | **4** | **67** | **65** | **21** | **371** |
+| **TOTAL** | **768** | **195** | **65** | **4** | **65** | **63** | **21** | **371** |
 
 ---
 
@@ -359,13 +359,13 @@ implementation strategy in DataFusion.
 |---|:---:|:---:|:---:|---:|---|---|
 | `extract(dow from ...)` | fn | 🚧 | P2 | 0 | — |  |
 | `extract(isodow from ...)` | fn | 🚧 | P2 | 0 | — |  |
-| `to_char` | fn | ✅ | — | 8 | format timestamp with time zone to text | PG numeric templates differ from DataFusion's. Native DataFusion. DataFusion supports timestamp formats; PG numeric templates differ. |
+| `to_char` | fn | 🔧 | — | 8 | format timestamp with time zone to text | In datafusion-pg-catalog: PostgreSQL templates (`YYYY-MM-DD`, `HH24:MI:SS`, `FM`, `TH`, `RM`, ...), verified against PostgreSQL 18. chrono `%`-patterns still go to DataFusion's function. |
 | `to_char(..., 'd')` | fn | 🚧 | P2 | 0 | — |  |
 | `to_char(..., 'id')` | fn | 🚧 | P2 | 0 | — |  |
 | `to_char(interval)` | fn | 🚧 | P2 | 0 | — |  |
-| `to_date` | fn | ✅ | — | 1 | convert text to date | Native DataFusion |
+| `to_date` | fn | 🔧 | — | 1 | convert text to date | In datafusion-pg-catalog: PostgreSQL templates. DataFusion's own `to_date` rejects `YYYY-MM-DD`. |
 | `to_number` | fn | 🚧 | P2 | 1 | convert text to numeric | PG numeric-template parser. |
-| `to_timestamp` | fn | ✅ | — | 2 | convert text to timestamp with time zone | Native DataFusion |
+| `to_timestamp` | fn | 🔧 | — | 2 | convert text to timestamp with time zone | In datafusion-pg-catalog: PostgreSQL templates. Returns `timestamptz`. |
 | `to_timestamp(double precision)` | fn | 🚧 | P2 | 0 | — |  |
 
 ## Date/Time Functions and Operators
@@ -405,7 +405,7 @@ implementation strategy in DataFusion.
 | `timezone` | fn | 🚧 | P2 | 9 | adjust time with time zone to new zone |  |
 | `to_char(...,
         'd')` | fn | 🚧 | P2 | 0 | — |  |
-| `to_timestamp` | fn | ✅ | — | 2 | convert text to timestamp with time zone | Native DataFusion |
+| `to_timestamp` | fn | 🔧 | — | 2 | convert text to timestamp with time zone | In datafusion-pg-catalog: PostgreSQL templates. Returns `timestamptz`. |
 | `transaction_timestamp` | fn | 🚧 | P2 | 1 | current transaction time |  |
 | `trunc` | fn | ✅ | — | 5 | value truncated to 'scale' of zero | PG 2-arg form: `trunc(x, n)`. Native DataFusion. Same 2-arg concern as round. |
 
@@ -629,7 +629,7 @@ implementation strategy in DataFusion.
 | `row_to_json` | fn | ❌ | P4 | 2 | map row to json with optional pretty printing | Blocked: no JSON/JSONB type in DataFusion. |
 | `to_json` | fn | ❌ | P4 | 1 | map input to json | Blocked: no JSON type. |
 | `to_jsonb` | fn | ❌ | P4 | 1 | map input to jsonb | Blocked: no JSON type. |
-| `to_timestamp` | fn | ✅ | — | 2 | convert text to timestamp with time zone | Native DataFusion |
+| `to_timestamp` | fn | 🔧 | — | 2 | convert text to timestamp with time zone | In datafusion-pg-catalog: PostgreSQL templates. Returns `timestamptz`. |
 
 ## Sequence Manipulation Functions
 
@@ -696,7 +696,7 @@ implementation strategy in DataFusion.
 | Function | Kind | Status | Pri | #overloads | Description | Notes |
 |---|:---:|:---:|:---:|---:|---|---|
 | `generate_series` | fn | ✅ | — | 9 | non-persistent series generator | Native DataFusion |
-| `generate_subscripts` | fn | 🚧 | P2 | 2 | array subscripts generator | Array subscript generator. |
+| `generate_subscripts` | fn | 🔧 | — | 2 | array subscripts generator | Two-argument form in SELECT projections. One-based Arrow arrays only. |
 | `unnest` | fn | 🚧 | P2 | 3 | expand multirange to set of ranges |  |
 
 ## Aggregate Functions
@@ -872,7 +872,7 @@ implementation strategy in DataFusion.
 | `pg_get_function_identity_arguments` | fn | 🚧 | P3 | 1 | identity argument list of a function |  |
 | `pg_get_function_result` | fn | 🚧 | P3 | 1 | result type of a function |  |
 | `pg_get_functiondef` | fn | 🚧 | P3 | 1 | definition of a function |  |
-| `pg_get_indexdef` | fn | 🚧 | P3 | 2 | index description (full create statement or single expression) with pretty-print option |  |
+| `pg_get_indexdef` | fn | 🚧 | P3 | 2 | index description (full create statement or single expression) with pretty-print option | Three-argument form returns NULL; no user index definitions. |
 | `pg_get_keywords` | fn | 🚧 | P2 | 1 | list of SQL keywords | Static lookup table. |
 | `pg_get_loaded_modules` | fn | ❌ | P4 | 1 | get info about loaded modules |  |
 | `pg_get_multixact_members` | fn | ❌ | P4 | 1 | view members of a multixactid |  |
@@ -921,7 +921,7 @@ implementation strategy in DataFusion.
 | `pg_ts_dict_is_visible` | fn | 🚧 | P3 | 1 | is text search dictionary visible in search path? |  |
 | `pg_ts_parser_is_visible` | fn | 🚧 | P3 | 1 | is text search parser visible in search path? |  |
 | `pg_ts_template_is_visible` | fn | 🚧 | P3 | 1 | is text search template visible in search path? |  |
-| `pg_type_is_visible` | fn | 🚧 | P3 | 1 | is type visible in search path? |  |
+| `pg_type_is_visible` | fn | 🔧 | — | 1 | is type visible in search path? | Built-in catalog types are visible; unknown OIDs return NULL. |
 | `pg_typeof` | fn | 🚧 | P2 | 1 | type of the argument | High-value; introspects expression type. |
 | `pg_visible_in_snapshot` | fn | ❌ | P4 | 1 | is xid8 visible in snapshot? | Snapshot machinery. |
 | `pg_wal_summary_contents` | fn | ❌ | P4 | 1 | contents of a WAL summary file | WAL internals. |
@@ -940,7 +940,7 @@ implementation strategy in DataFusion.
 | `to_regproc` | fn | 🚧 | P3 | 1 | convert proname to regproc |  |
 | `to_regprocedure` | fn | 🚧 | P3 | 1 | convert proname to regprocedure |  |
 | `to_regrole` | fn | 🚧 | P3 | 1 | convert role name to regrole |  |
-| `to_regtype` | fn | 🚧 | P3 | 1 | convert type name to regtype |  |
+| `to_regtype` | fn | 🔧 | — | 1 | convert type name to regtype | Built-in catalog names and common display names; returns the numeric OID. |
 | `to_regtypemod` | fn | 🚧 | P3 | 1 | convert type name to type modifier |  |
 | `txid_current` | fn | ❌ | P4 | 1 | get current transaction ID | No MVCC transaction IDs. |
 | `txid_current_if_assigned` | fn | ❌ | P4 | 1 | get current transaction ID |  |
@@ -952,7 +952,7 @@ implementation strategy in DataFusion.
 | `txid_visible_in_snapshot` | fn | ❌ | P4 | 1 | is txid visible in snapshot? |  |
 | `unicode_version` | fn | 🚧 | P3 | 1 | Unicode version used by Postgres |  |
 | `user` | fn | 🚧 | P1 | 0 | Equivalent to current_user | Alias of `current_user`. |
-| `version` | fn | ✅ | — | 1 | PostgreSQL version string | Native DataFusion |
+| `version` | fn | ✅ | — | 1 | PostgreSQL version string | Native DataFusion outside the server. The server reports the pgwire handshake version and DataFusion version. |
 
 ## System Administration Functions
 
@@ -964,12 +964,12 @@ implementation strategy in DataFusion.
 | `brin_summarize_new_values` | fn | ❌ | P4 | 1 | brin: standalone scan new table pages |  |
 | `brin_summarize_range` | fn | ❌ | P4 | 1 | brin: standalone scan new table pages |  |
 | `convert_from` | fn | 🚧 | P4 | 1 | convert string with specified source encoding name |  |
-| `current_setting` | fn | 🚧 | P2 | 2 | SHOW X as a function, optionally no error for missing variable | Shim-able via DataFusion `SessionConfig`. |
+| `current_setting` | fn | 🔧 | — | 2 | SHOW X as a function, optionally no error for missing variable | In datafusion-pg-catalog: `search_path`, `TimeZone`, `standard_conforming_strings` and `jit` (always off). |
 | `gin_clean_pending_list` | fn | ❌ | P4 | 1 | clean up GIN pending list | GIN index internals. |
 | `pg_advisory_lock` | fn | ❌ | P4 | 2 | obtain exclusive advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_lock_shared` | fn | ❌ | P4 | 2 | obtain shared advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_unlock` | fn | ❌ | P4 | 2 | release exclusive advisory lock | Advisory locks; no shared lock manager. |
-| `pg_advisory_unlock_all` | fn | ❌ | P4 | 1 | release all advisory locks | Advisory locks; no shared lock manager. |
+| `pg_advisory_unlock_all` | fn | ❌ | P4 | 1 | release all advisory locks | Accepted as a pool cleanup no-op; advisory locks are unsupported. |
 | `pg_advisory_unlock_shared` | fn | ❌ | P4 | 2 | release shared advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_xact_lock` | fn | ❌ | P4 | 2 | obtain exclusive advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_xact_lock_shared` | fn | ❌ | P4 | 2 | obtain shared advisory lock | Advisory locks; no shared lock manager. |
@@ -1064,7 +1064,7 @@ implementation strategy in DataFusion.
 | `pg_wal_replay_resume` | fn | ❌ | P4 | 1 | resume wal replay, if it was paused | WAL replay. |
 | `pg_walfile_name` | fn | ❌ | P4 | 1 | wal filename, given a wal location | WAL. |
 | `pg_walfile_name_offset` | fn | ❌ | P4 | 1 | wal filename and byte offset, given a wal location | WAL. |
-| `set_config` | fn | 🚧 | P2 | 1 | SET X as a function | Shim-able via DataFusion `SessionConfig`. |
+| `set_config` | fn | 🔧 | — | 1 | SET X as a function | In datafusion-pg-catalog: only disabling or resetting `jit` is supported. |
 
 ## Trigger Functions
 

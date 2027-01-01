@@ -14,9 +14,10 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::temporal_conversions::{
     time_to_time32ms, time_to_time32s, time_to_time64ns, time_to_time64us,
 };
-use datafusion::common::ParamValues;
 use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::utils::SingleRowListArrayBuilder;
+use datafusion::common::{ExprSchema, ParamValues};
+use datafusion::logical_expr::{Distinct, LogicalPlan};
 use datafusion::prelude::*;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, stream};
@@ -24,7 +25,7 @@ use half::f16;
 use pg_interval::Interval;
 use pgwire::api::Type;
 use pgwire::api::portal::{Format, Portal};
-use pgwire::api::results::QueryResponse;
+use pgwire::api::results::{FieldInfo, QueryResponse};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 use pgwire::types::FromSqlText;
@@ -40,13 +41,86 @@ use super::{
     arrow_schema_to_pg_fields, encode_recordbatch, into_pg_type, list_element_field, logical_type,
 };
 
+/// DataFusion's array_agg builds a fresh list from its argument's physical
+/// type, dropping the OID marker. Recover it at the wire boundary only:
+/// changing a list child field inside a recursive plan would also change the
+/// Arrow type expected by its working table.
+fn oid_array_column(plan: &LogicalPlan, index: usize) -> bool {
+    match plan {
+        LogicalPlan::Projection(p) => oid_array_expr(&p.expr[index], &p.input),
+        LogicalPlan::Aggregate(a) => {
+            let first = a.schema.fields().len() - a.aggr_expr.len();
+            index >= first && oid_array_expr(&a.aggr_expr[index - first], &a.input)
+        }
+        LogicalPlan::Filter(f) => oid_array_column(&f.input, index),
+        LogicalPlan::SubqueryAlias(a) => oid_array_column(&a.input, index),
+        LogicalPlan::Sort(s) => oid_array_column(&s.input, index),
+        LogicalPlan::Limit(l) => oid_array_column(&l.input, index),
+        LogicalPlan::Distinct(Distinct::All(input)) => oid_array_column(input, index),
+        LogicalPlan::RecursiveQuery(q) => oid_array_column(&q.static_term, index),
+        _ => false,
+    }
+}
+
+fn oid_array_expr(expr: &Expr, input: &LogicalPlan) -> bool {
+    match expr {
+        Expr::Alias(a) => oid_array_expr(&a.expr, input),
+        Expr::Column(c) => input
+            .schema()
+            .maybe_index_of_column(c)
+            .is_some_and(|i| oid_array_column(input, i)),
+        Expr::ScalarSubquery(s) => oid_array_column(&s.subquery, 0),
+        Expr::Case(c)
+            if c.else_expr
+                .as_deref()
+                .is_none_or(|e| matches!(e, Expr::Literal(ScalarValue::Null, _))) =>
+        {
+            c.when_then_expr
+                .iter()
+                .all(|(_, then)| oid_array_expr(then, input))
+        }
+        Expr::AggregateFunction(f) if f.func.name() == "array_agg" => {
+            matches!(f.params.args.as_slice(), [Expr::Column(c)]
+                if input.schema().field_from_column(c).is_ok_and(|field| field.metadata().contains_key(super::PG_OID_ALIAS_KEY)))
+        }
+        // `ARRAY(subquery)` plans as `coalesce(array_agg(col), [])` so that no
+        // rows give `{}`; the first argument carries the aggregate.
+        Expr::ScalarFunction(f) if f.name() == "coalesce" => {
+            matches!(f.args.as_slice(), [arg, _] if oid_array_expr(arg, input))
+        }
+        _ => false,
+    }
+}
+
+/// Use the same PostgreSQL types for Describe and for encoding the result.
+pub fn plan_to_pg_fields(
+    plan: &LogicalPlan,
+    format: &Format,
+    options: Option<Arc<FormatOptions>>,
+) -> PgWireResult<Vec<FieldInfo>> {
+    let mut fields = arrow_schema_to_pg_fields(plan.schema().as_arrow(), format, options)?;
+    for (i, field) in fields.iter_mut().enumerate() {
+        if *field.datatype() == Type::INT4_ARRAY && oid_array_column(plan, i) {
+            *field = FieldInfo::new(
+                field.name().into(),
+                None,
+                None,
+                Type::OID_ARRAY,
+                field.format(),
+            )
+            .with_format_options(field.format_options().clone());
+        }
+    }
+    Ok(fields)
+}
+
 pub async fn encode_dataframe(
     df: DataFrame,
     format: &Format,
     data_format_options: Option<Arc<FormatOptions>>,
 ) -> PgWireResult<QueryResponse> {
-    let fields = Arc::new(arrow_schema_to_pg_fields(
-        df.schema().as_arrow(),
+    let fields = Arc::new(plan_to_pg_fields(
+        df.logical_plan(),
         format,
         data_format_options,
     )?);
