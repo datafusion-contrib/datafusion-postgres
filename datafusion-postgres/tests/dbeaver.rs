@@ -2,6 +2,10 @@ use pgwire::api::query::SimpleQueryHandler;
 
 use datafusion_postgres::testing::*;
 
+const RELATION_SIZES: &str = "select c.oid,pg_catalog.pg_total_relation_size(c.oid) as total_rel_size,pg_catalog.pg_relation_size(c.oid) as rel_size
+     FROM pg_class c
+     WHERE c.relnamespace='public'";
+
 const DBEAVER_QUERIES: &[&str] = &[
     "SET extra_float_digits = 3",
     "SET application_name = 'PostgreSQL JDBC Driver'",
@@ -22,9 +26,7 @@ const DBEAVER_QUERIES: &[&str] = &[
     FROM pg_catalog.pg_class c
     LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=c.oid AND d.objsubid=0 AND d.classoid='pg_class'::regclass
     WHERE c.relnamespace=11 AND c.relkind not in ('i','I','c')",
-    "select c.oid,pg_catalog.pg_total_relation_size(c.oid) as total_rel_size,pg_catalog.pg_relation_size(c.oid) as rel_size
-     FROM pg_class c
-     WHERE c.relnamespace='public'",
+    RELATION_SIZES,
 
     "SELECT i.*,i.indkey as keys,c.relname,c.relnamespace,c.relam,c.reltablespace,tc.relname as tabrelname,dsc.description,pg_catalog.pg_get_expr(i.indpred, i.indrelid) as pred_expr,pg_catalog.pg_get_expr(i.indexprs, i.indrelid, true) as expr,pg_catalog.pg_relation_size(i.indexrelid) as index_rel_size,pg_catalog.pg_stat_get_numscans(i.indexrelid) as index_num_scans FROM pg_catalog.pg_index i
     INNER JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
@@ -41,6 +43,21 @@ const DBEAVER_QUERIES: &[&str] = &[
     ORDER BY c.oid",
 
 ];
+
+#[tokio::test]
+async fn relation_sizes_return_the_public_table_oid() {
+    let service = setup_handlers();
+    let mut client = MockClient::new();
+    let mut results = service.do_query(&mut client, &format!(
+        "CREATE TABLE games (id INT); SELECT oid FROM pg_class WHERE relname = 'games'; {RELATION_SIZES}"
+    )).await.unwrap();
+    let sizes = row_texts(results.pop().unwrap()).await;
+    let oid = scalar_text(results.pop().unwrap()).await;
+    assert_eq!(
+        sizes,
+        vec![vec![Some(oid), Some("0".into()), Some("0".into())]]
+    );
+}
 
 #[tokio::test]
 pub async fn test_dbeaver_startup_sql() {

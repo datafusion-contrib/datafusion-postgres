@@ -25,13 +25,20 @@ use crate::pg_catalog::catalog_info::CatalogInfo;
 use crate::pg_catalog::context::PgCatalogContextProvider;
 use crate::pg_catalog::empty_table::EmptyTable;
 
+mod columns;
+mod like_escape;
+mod type_lookup;
+
 pub mod array_bounds_udf;
 pub mod catalog_info;
 pub mod context;
+pub mod current_setting;
 pub mod empty_table;
 pub mod format_type;
+mod function_relation;
 pub mod generate_series_arg_coercion;
 pub mod has_privilege_udf;
+mod namespace_planner;
 pub mod oid_field;
 pub mod oid_type_planner;
 pub mod pg_attribute;
@@ -48,6 +55,7 @@ pub mod pg_views;
 #[cfg(feature = "pgvector")]
 pub mod pgvector;
 pub mod quote_ident_udf;
+mod sort_subquery;
 
 const PG_CATALOG_TABLE_PG_AGGREGATE: &str = "pg_aggregate";
 const PG_CATALOG_TABLE_PG_AM: &str = "pg_am";
@@ -254,12 +262,18 @@ pub(crate) fn resolve_oid(
     }
 }
 
-// Create custom schema provider for pg_catalog
+/// All pg_catalog schemas installed on a session enumerate the same catalog
+/// list. They and the namespace lookup planner must agree on its OIDs.
+#[derive(Debug)]
+struct CatalogOids {
+    counter: Arc<AtomicU32>,
+    cache: Arc<RwLock<HashMap<OidCacheKey, Oid>>>,
+}
+
 #[derive(Debug)]
 pub struct PgCatalogSchemaProvider<C, P> {
     catalog_list: C,
-    oid_counter: Arc<AtomicU32>,
-    oid_cache: Arc<RwLock<HashMap<OidCacheKey, Oid>>>,
+    oids: Arc<CatalogOids>,
     static_tables: Arc<PgCatalogStaticTables>,
     context_provider: P,
 }
@@ -271,9 +285,31 @@ impl<C: CatalogInfo, P: PgCatalogContextProvider> SchemaProvider for PgCatalogSc
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        // These keys let DataFusion prove type lookup subqueries return at
+        // most one row (e.g. the range belonging to a multirange in Npgsql).
+        let keyed = match name.to_ascii_lowercase().as_str() {
+            PG_CATALOG_TABLE_PG_RANGE => Some(
+                self.static_tables
+                    .pg_range
+                    .keyed("rngtypid", Some("rngmultitypid"))?,
+            ),
+            PG_CATALOG_TABLE_PG_TYPE => Some(self.static_tables.pg_type.keyed("oid", None)?),
+            PG_CATALOG_TABLE_PG_COLLATION => {
+                Some(self.static_tables.pg_collation.keyed("oid", None)?)
+            }
+            _ => None,
+        };
+        if let Some(table) = keyed {
+            return Ok(Some(Arc::new(table)));
+        }
         if let Some(table) = self.build_table_by_name(name)? {
-            let table_provider = table.try_into_table_provider()?;
-            Ok(Some(table_provider))
+            let provider = table.try_into_table_provider()?;
+            if name.eq_ignore_ascii_case(PG_CATALOG_TABLE_PG_CLASS) {
+                return Ok(Some(Arc::new(pg_class::PgClassProvider::try_new(
+                    provider,
+                )?)));
+            }
+            Ok(Some(provider))
         } else {
             Ok(None)
         }
@@ -292,8 +328,10 @@ impl<C: CatalogInfo, P: PgCatalogContextProvider> PgCatalogSchemaProvider<C, P> 
     ) -> Result<PgCatalogSchemaProvider<C, P>> {
         Ok(Self {
             catalog_list,
-            oid_counter: Arc::new(AtomicU32::new(16384)),
-            oid_cache: Arc::new(RwLock::new(HashMap::new())),
+            oids: Arc::new(CatalogOids {
+                counter: Arc::new(AtomicU32::new(16384)),
+                cache: Arc::default(),
+            }),
             static_tables,
             context_provider,
         })
@@ -430,32 +468,32 @@ impl<C: CatalogInfo, P: PgCatalogContextProvider> PgCatalogSchemaProvider<C, P> 
             PG_CATALOG_TABLE_PG_ATTRIBUTE => {
                 let table = Arc::new(pg_attribute::PgAttributeTable::new(
                     self.catalog_list.clone(),
-                    self.oid_counter.clone(),
-                    self.oid_cache.clone(),
+                    self.oids.counter.clone(),
+                    self.oids.cache.clone(),
                 ));
                 Ok(Some(PgCatalogTable::Dynamic(table)))
             }
             PG_CATALOG_TABLE_PG_CLASS => {
                 let table = Arc::new(pg_class::PgClassTable::new(
                     self.catalog_list.clone(),
-                    self.oid_counter.clone(),
-                    self.oid_cache.clone(),
+                    self.oids.counter.clone(),
+                    self.oids.cache.clone(),
                 ));
                 Ok(Some(PgCatalogTable::Dynamic(table)))
             }
             PG_CATALOG_TABLE_PG_DATABASE => {
                 let table = Arc::new(pg_database::PgDatabaseTable::new(
                     self.catalog_list.clone(),
-                    self.oid_counter.clone(),
-                    self.oid_cache.clone(),
+                    self.oids.counter.clone(),
+                    self.oids.cache.clone(),
                 ));
                 Ok(Some(PgCatalogTable::Dynamic(table)))
             }
             PG_CATALOG_TABLE_PG_NAMESPACE => {
                 let table = Arc::new(pg_namespace::PgNamespaceTable::new(
                     self.catalog_list.clone(),
-                    self.oid_counter.clone(),
-                    self.oid_cache.clone(),
+                    self.oids.counter.clone(),
+                    self.oids.cache.clone(),
                 ));
                 Ok(Some(PgCatalogTable::Dynamic(table)))
             }
@@ -516,6 +554,16 @@ impl ArrowTable {
             schema: reader.schema(),
             data: reader.collect::<Result<_, _>>()?,
         })
+    }
+
+    fn keyed(&self, primary: &str, unique: Option<&str>) -> Result<MemTable> {
+        use datafusion::common::{Constraint, Constraints};
+        let mut keys = vec![Constraint::PrimaryKey(vec![self.schema.index_of(primary)?])];
+        if let Some(column) = unique {
+            keys.push(Constraint::Unique(vec![self.schema.index_of(column)?]));
+        }
+        let table = MemTable::try_new(self.schema(), vec![self.data.clone()])?;
+        Ok(table.with_constraints(Constraints::new_unverified(keys)))
     }
 
     /// Convert the arrow data into datafusion MemTable
@@ -978,11 +1026,18 @@ where
     P: PgCatalogContextProvider,
 {
     let static_tables = Arc::new(PgCatalogStaticTables::try_new()?);
-    let pg_catalog = Arc::new(PgCatalogSchemaProvider::try_new(
+    let mut pg_catalog = PgCatalogSchemaProvider::try_new(
         session_context.state().catalog_list().clone(),
         static_tables.clone(),
         context_provider,
-    )?);
+    )?;
+    let existing_oids = session_context
+        .copied_config()
+        .get_extension::<CatalogOids>();
+    if let Some(oids) = &existing_oids {
+        pg_catalog.oids = oids.clone();
+    }
+    let pg_catalog = Arc::new(pg_catalog);
     session_context
         .catalog(catalog_name)
         .ok_or_else(|| {
@@ -993,6 +1048,8 @@ where
     session_context.register_udf(create_current_database_udf(catalog_name));
     session_context.register_udf(create_current_schema_udf());
     session_context.register_udf(create_current_schemas_udf());
+    session_context.register_udf(current_setting::udf());
+    session_context.register_udf(current_setting::set_config());
     //    session_context.register_udf(create_version_udf());
     session_context.register_udf(create_pg_get_userbyid_udf());
     session_context.register_udf(has_privilege_udf::create_has_privilege_udf(
@@ -1007,9 +1064,20 @@ where
     session_context.register_udf(has_privilege_udf::create_has_privilege_udf(
         "has_any_column_privilege",
     ));
+    session_context.register_udf(like_escape::udf());
+    // No user index DDL is exposed by this catalog.
+    session_context.register_udf(constant_udf(
+        "pg_get_indexdef",
+        vec![DataType::Int32, DataType::Int64, DataType::Boolean],
+        ScalarValue::Utf8(None),
+        Volatility::Stable,
+    ));
+    for function in type_lookup::type_functions(&static_tables.pg_type) {
+        session_context.register_udf(function);
+    }
     session_context.register_udf(create_pg_table_is_visible());
     session_context.register_udf(format_type::create_format_type_udf());
-    session_context.register_udf(create_session_user_udf());
+    session_context.register_udf(create_session_user_udf().with_aliases(["user"]));
     session_context.register_udtf("pg_get_keywords", static_tables.pg_get_keywords.clone());
     session_context.register_udf(pg_get_expr_udf::create_pg_get_expr_udf());
     session_context.register_udf(create_pg_get_partkeydef_udf());
@@ -1017,6 +1085,14 @@ where
     session_context.register_udf(create_pg_get_statisticsobjdef_columns_udf());
     session_context.register_udf(create_pg_encoding_to_char_udf());
     session_context.register_udf(create_pg_backend_pid_udf());
+    // There are no advisory locks to release. Pools include this in their
+    // reset sequence; unlike acquiring a lock, releasing all is a no-op.
+    session_context.register_udf(constant_udf(
+        "pg_advisory_unlock_all",
+        vec![],
+        ScalarValue::Utf8(None),
+        Volatility::Volatile,
+    ));
     session_context.register_udf(create_pg_relation_size_udf());
     session_context.register_udf(create_pg_total_relation_size_udf());
     session_context.register_udf(create_pg_stat_get_numscans());
@@ -1041,10 +1117,45 @@ where
         use datafusion::execution::session_state::SessionStateBuilder;
         let state = session_context.state_ref();
         let existing = state.read().clone();
-        let new_state = SessionStateBuilder::new_from_existing(existing)
+        let mut new_state = SessionStateBuilder::new_from_existing(existing)
             .with_type_planner(Arc::new(oid_type_planner::PgOidTypePlanner))
             .build();
+        if existing_oids.is_none() {
+            use datafusion::logical_expr::registry::FunctionRegistry;
+
+            let namespaces = pg_catalog
+                .build_table_by_name(PG_CATALOG_TABLE_PG_NAMESPACE)?
+                .expect("pg_namespace is a built-in catalog table")
+                .try_into_table_provider()?;
+            new_state
+                .register_expr_planner(Arc::new(namespace_planner::NamespacePlanner(namespaces)))?;
+            new_state
+                .register_relation_planner(Arc::new(function_relation::FunctionRelationPlanner))?;
+            new_state.add_analyzer_rule(Arc::new(sort_subquery::ProjectSortSubqueries));
+            new_state
+                .config_mut()
+                .set_extension(pg_catalog.oids.clone());
+        }
         *state.write() = new_state;
+    }
+
+    // The session may expose multiple catalogs, all sharing these planners.
+    {
+        use datafusion::logical_expr::registry::FunctionRegistry;
+        let state = session_context.state_ref();
+        let mut state = state.write();
+        if state
+            .config()
+            .get_extension::<columns::ColumnsPlanner>()
+            .is_none()
+        {
+            let columns = Arc::new(columns::ColumnsPlanner);
+            state.register_expr_planner(Arc::new(type_lookup::RegprocPlanner::new(
+                &static_tables.pg_proc,
+            )))?;
+            state.register_relation_planner(columns.clone())?;
+            state.config_mut().set_extension(columns);
+        }
     }
 
     // Widen Postgres int4 bounds to int8 for `generate_series`/`range`. Their
@@ -1243,6 +1354,36 @@ mod test {
             oid_before, oid_after,
             "OID of the 'public' schema must not change after querying pg_attribute"
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_name_comparisons_use_live_catalog_oids() {
+        use crate::pg_catalog::context::EmptyContextProvider;
+        use datafusion::catalog::MemoryCatalogProvider;
+
+        let ctx = ctx_with_user_table().await;
+        ctx.register_catalog("other", Arc::new(MemoryCatalogProvider::new()));
+        setup_pg_catalog(&ctx, "other", EmptyContextProvider).unwrap();
+        collect(&ctx, "CREATE SCHEMA other.public").await;
+        collect(&ctx, "CREATE TABLE other.public.u (id INT)").await;
+        collect(&ctx, "CREATE SCHEMA analytics").await;
+        collect(&ctx, "CREATE TABLE analytics.v (id INT)").await;
+
+        for (predicate, expected) in [
+            ("'public' = c.relnamespace", 2),
+            ("c.relnamespace = 'analytics'", 1),
+            ("c.relnamespace <> 'public'", 1),
+            ("c.relnamespace = 'missing'", 0),
+            ("c.relnamespace = '11'", 0),
+        ] {
+            let sql = format!(
+                "SELECT count(*) FROM other.pg_catalog.pg_class c \
+                 WHERE c.relname IN ('t', 'u', 'v') AND {predicate}"
+            );
+            assert_eq!(first_i64(&collect(&ctx, &sql).await), expected, "{sql}");
+        }
+        let sql = "SELECT count(*) FROM (VALUES ('public')) c(relnamespace) WHERE c.relnamespace = 'public'";
+        assert_eq!(first_i64(&collect(&ctx, sql).await), 1);
     }
 
     #[tokio::test]

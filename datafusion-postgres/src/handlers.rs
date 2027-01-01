@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
@@ -15,13 +16,18 @@ use pgwire::api::cancel::{CancelHandler, DefaultCancelHandler};
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{FieldInfo, Response, Tag};
-use pgwire::api::stmt::QueryParser;
+use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::PortalStore;
 use pgwire::api::{
     ClientInfo, ClientPortalStore, ConnectionManager, ErrorHandler, PgWireServerHandlers, Type,
 };
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
+use pgwire::messages::extendedquery::{
+    Close, CloseComplete, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT,
+};
+use pgwire::messages::response::TransactionStatus;
+use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::ParameterStatus;
 use pgwire::types::format::FormatOptions;
 
@@ -29,10 +35,10 @@ use crate::hooks::QueryHook;
 use crate::hooks::cursor::CursorStatementHook;
 use crate::hooks::set_show::{SetShowHook, session_time_zone};
 use crate::hooks::transactions::TransactionStatementHook;
-use crate::session::{execute_plan, refresh_plan, session_for, startup_timezone};
+use crate::session::{execute_plan, planning_state, refresh_plan, session_for, startup_timezone};
 use crate::{client, planner};
 use arrow_pg::datatypes::df;
-use arrow_pg::datatypes::{arrow_schema_to_pg_fields, into_pg_type};
+use arrow_pg::datatypes::into_pg_type;
 use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 
 /// Simple startup handler that does no authentication
@@ -215,8 +221,42 @@ pub(crate) fn default_query_hooks() -> Vec<Arc<dyn QueryHook>> {
     ]
 }
 
+// pgwire snapshots transaction status before calling do_query. Its BEGIN
+// tag cannot leave a failed transaction, but ROLLBACK TO must. Only resume
+// for a parsed rollback-to; invalid names still error and abort as usual.
+fn is_rollback_to(stmt: &sqlparser::ast::Statement) -> bool {
+    matches!(
+        stmt,
+        sqlparser::ast::Statement::Rollback {
+            savepoint: Some(_),
+            ..
+        }
+    )
+}
+
 #[async_trait]
 impl SimpleQueryHandler for DfSessionService {
+    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
+    where
+        C: ClientInfo
+            + ClientPortalStore
+            + futures::Sink<PgWireBackendMessage>
+            + Unpin
+            + Send
+            + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<C::Error>,
+    {
+        if client.transaction_status() == TransactionStatus::Error
+            && let Ok(statements) = self.parser.sql_parser.parse(&query.query)
+            && statements.first().is_some_and(is_rollback_to)
+        {
+            client.set_transaction_status(TransactionStatus::Transaction);
+        }
+        self._on_query(client, query).await
+    }
+
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo
@@ -254,7 +294,19 @@ impl SimpleQueryHandler for DfSessionService {
                     .handle_simple_query(&statement, &session_context, client)
                     .await
                 {
-                    results.push(result?);
+                    let result = result?;
+                    // pgwire applies the tags only after the whole batch has
+                    // run. Following statements (SAVEPOINT, DISCARD ALL) need
+                    // to see BEGIN/COMMIT in the same simple query already.
+                    match &result {
+                        Response::TransactionStart(_) => client.set_transaction_status(
+                            client.transaction_status().to_in_transaction_state(),
+                        ),
+                        Response::TransactionEnd(_) => client
+                            .set_transaction_status(client.transaction_status().to_idle_state()),
+                        _ => {}
+                    }
+                    results.push(result);
                     continue 'stmt;
                 }
             }
@@ -279,6 +331,20 @@ impl SimpleQueryHandler for DfSessionService {
     }
 }
 
+// pgwire's PortalStore exposes clear_portals but only individual statement
+// removal. Track live names, not plans, to implement DISCARD ALL on a pooled
+// connection. A normal RESET ALL must *not* evict these statements.
+#[derive(Default)]
+struct WireStatements(Mutex<HashSet<String>>);
+
+pub(crate) fn clear_wire_statements(client: &dyn crate::hooks::HookClient) {
+    if let Some(names) = client.session_extensions().get::<WireStatements>() {
+        for name in names.0.lock().unwrap().drain() {
+            client.portal_store().rm_statement(&name);
+        }
+    }
+}
+
 #[async_trait]
 impl ExtendedQueryHandler for DfSessionService {
     type Statement = (String, Option<(sqlparser::ast::Statement, LogicalPlan)>);
@@ -286,6 +352,98 @@ impl ExtendedQueryHandler for DfSessionService {
 
     fn query_parser(&self) -> Arc<Self::QueryParser> {
         self.parser.clone()
+    }
+
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo
+            + ClientPortalStore
+            + futures::Sink<PgWireBackendMessage>
+            + Unpin
+            + Send
+            + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<C::Error>,
+    {
+        use futures::SinkExt;
+        let stmt = StoredStatement::parse(client, &message, self.query_parser()).await?;
+        let name = message
+            .name
+            .unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
+        match stmt {
+            Some(stmt) => client.portal_store().put_statement(Arc::new(stmt)),
+            None => client.portal_store().put_empty_statement(&name),
+        }
+        client
+            .session_extensions()
+            .get_or_insert_with(WireStatements::default)
+            .0
+            .lock()
+            .unwrap()
+            .insert(name);
+        client
+            .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+            .await?;
+        Ok(())
+    }
+
+    async fn on_execute<C>(
+        &self,
+        client: &mut C,
+        message: pgwire::messages::extendedquery::Execute,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo
+            + ClientPortalStore
+            + futures::Sink<PgWireBackendMessage>
+            + Unpin
+            + Send
+            + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<C::Error>,
+    {
+        if client.transaction_status() == TransactionStatus::Error
+            && let Some(pgwire::api::store::Entry::Value(portal)) = client
+                .portal_store()
+                .get_portal(message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME))
+            && let Some((stmt, _)) = &portal.statement.statement.1
+            && is_rollback_to(stmt)
+        {
+            client.set_transaction_status(TransactionStatus::Transaction);
+        }
+        self._on_execute(client, message).await
+    }
+
+    async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
+    where
+        C: ClientInfo
+            + ClientPortalStore
+            + futures::Sink<PgWireBackendMessage>
+            + Unpin
+            + Send
+            + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<C::Error>,
+    {
+        use futures::SinkExt;
+        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        match message.target_type {
+            TARGET_TYPE_BYTE_STATEMENT => {
+                client.portal_store().rm_statement(name);
+                if let Some(names) = client.session_extensions().get::<WireStatements>() {
+                    names.0.lock().unwrap().remove(name);
+                }
+            }
+            TARGET_TYPE_BYTE_PORTAL => client.portal_store().rm_portal(name),
+            _ => return Err(PgWireError::InvalidTargetType(message.target_type)),
+        }
+        client
+            .send(PgWireBackendMessage::CloseComplete(CloseComplete::new()))
+            .await?;
+        Ok(())
     }
 
     async fn do_query<C>(
@@ -411,9 +569,7 @@ fn check_cached_schema(cached: &LogicalPlan, current: &LogicalPlan) -> PgWireRes
     if cached.schema() == current.schema() {
         return Ok(());
     }
-    let fields = |p: &LogicalPlan| {
-        arrow_schema_to_pg_fields(p.schema().as_arrow(), &Format::UnifiedText, None)
-    };
+    let fields = |p: &LogicalPlan| df::plan_to_pg_fields(p, &Format::UnifiedText, None);
     if fields(cached)?
         .iter()
         .map(FieldInfo::datatype)
@@ -505,8 +661,6 @@ impl QueryParser for Parser {
         let query = statement.to_string();
 
         let context = session_for(&self.session_template, client).await?;
-        let state = context.state();
-
         for hook in &self.query_hooks {
             if let Some(logical_plan) = hook
                 .handle_extended_parse_query(&statement, &context, client)
@@ -516,10 +670,11 @@ impl QueryParser for Parser {
             }
         }
 
+        let (state, config) = planning_state(&context);
         let logical_plan = state
             .statement_to_plan(Statement::Statement(Box::new(statement.clone())))
             .await
-            .and_then(|plan| refresh_plan(plan, state.config_options()))
+            .and_then(|plan| refresh_plan(plan, &config))
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         // The EXECUTE statement itself has an empty schema. DataFusion's
         // EXECUTE just binds the stored plan into a lazy DataFrame, which
@@ -553,9 +708,8 @@ impl QueryParser for Parser {
     ) -> PgWireResult<Vec<FieldInfo>> {
         if let (_, Some((_, plan))) = stmt {
             if !matches!(plan, LogicalPlan::Ddl(_) | LogicalPlan::Dml(_)) {
-                let schema = plan.schema();
-                let fields = arrow_schema_to_pg_fields(
-                    schema.as_arrow(),
+                let fields = df::plan_to_pg_fields(
+                    plan,
                     column_format.unwrap_or(&Format::UnifiedText),
                     None,
                 )?;

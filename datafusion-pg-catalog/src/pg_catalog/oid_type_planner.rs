@@ -41,9 +41,9 @@ use arrow_schema::extension::{Json, Uuid};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::Result;
 use datafusion::logical_expr::planner::TypePlanner;
-use datafusion::sql::sqlparser::ast::{DataType as SQLDataType, ObjectNamePart};
+use datafusion::sql::sqlparser::ast::{ArrayElemTypeDef, DataType as SQLDataType, ObjectNamePart};
 
-use crate::pg_catalog::oid_field::is_oid_alias;
+use crate::pg_catalog::oid_field::{is_oid_alias, kind, oid_field};
 
 /// Recognize Postgres type names DataFusion rejects and map them to Arrow
 /// types/metadata at planning time.
@@ -221,9 +221,19 @@ impl TypePlanner for PgOidTypePlanner {
         if let Some(field) = Self::vector_field(sql_type) {
             return Ok(Some(field));
         }
-        // 1. Scalar oid-alias types (regclass, oid, ...) -> plain int4. Arrays of these (`regtype[]`) are handled by DataFusion
-        //    recursing into this planner for the element type, so no Array arm
-        //    is needed here.
+        // An oid[] parameter must bootstrap codecs without first loading the
+        // int4[] codec. Tag only the child field, not the cast target itself.
+        if let SQLDataType::Array(ArrayElemTypeDef::SquareBracket(element, None)) = sql_type
+            && Self::custom_type_name(element).as_deref() == Some(kind::OID)
+        {
+            return Ok(Some(Arc::new(Field::new_list(
+                "",
+                oid_field("item", kind::OID, true),
+                true,
+            ))));
+        }
+        // 1. Scalar oid-alias types (regclass, oid, ...) -> plain int4. Other
+        //    arrays (`regtype[]`, etc.) use DataFusion's element recursion.
         if Self::is_oid_alias_type(sql_type) {
             return Ok(Some(Self::oid_field()));
         }

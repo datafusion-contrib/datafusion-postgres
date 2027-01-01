@@ -146,15 +146,20 @@ fn placeholder_field(expr: &Expr) -> Option<(&str, &datafusion::arrow::datatypes
 pub fn ordered_parameter_entries(
     params: &HashMap<String, Option<DataType>>,
 ) -> Vec<(String, Option<DataType>)> {
-    let mut entries = params.iter().collect::<Vec<_>>();
-    entries.sort_by_key(|(key, _)| {
-        key.trim_start_matches('$')
-            .parse::<u32>()
-            .unwrap_or(u32::MAX)
-    });
-    entries
-        .into_iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
+    // A rewrite can drop a projection containing $1..$9 while retaining
+    // $10. Bind still sends all ten values: never shift the surviving slots.
+    // Bound sparse indices by the wire protocol's parameter count.
+    let last = params
+        .keys()
+        .filter_map(|key| key.strip_prefix('$')?.parse::<u16>().ok())
+        .max()
+        .unwrap_or(0);
+    (1..=last)
+        .map(|i| {
+            let id = format!("${i}");
+            let datatype = params.get(&id).cloned().flatten();
+            (id, datatype)
+        })
         .collect()
 }
 
@@ -179,6 +184,18 @@ mod tests {
         let plan =
             LogicalPlan::Projection(Projection::try_new(vec![expr], Arc::new(empty)).unwrap());
         parameter_override_types(&plan).remove("$1")
+    }
+
+    #[test]
+    fn positional_parameters_keep_gaps_after_a_rewrite() {
+        let entries = ordered_parameter_entries(&HashMap::from([
+            ("$10".to_string(), Some(DataType::Utf8)),
+            ("$2".to_string(), Some(DataType::Int32)),
+        ]));
+        assert_eq!(entries.len(), 10);
+        assert_eq!(entries[0], ("$1".into(), None));
+        assert_eq!(entries[1], ("$2".into(), Some(DataType::Int32)));
+        assert_eq!(entries[9], ("$10".into(), Some(DataType::Utf8)));
     }
 
     #[test]

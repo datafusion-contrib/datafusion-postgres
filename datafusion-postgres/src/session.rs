@@ -31,7 +31,7 @@ use std::sync::Arc;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result as DfResult;
-use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan, Statement};
 use datafusion::prelude::{DataFrame, SessionContext};
 use log::warn;
@@ -50,9 +50,30 @@ pub(crate) fn new_connection_session(template: &SessionContext) -> SessionContex
     // marked as "execution started" for the query that requested it. Unlike a
     // plain clone of the state, `new_from_existing` does not carry over the
     // template's session id and prepared statements.
-    SessionContext::new_with_state(
+    let ctx = SessionContext::new_with_state(
         SessionStateBuilder::new_from_existing(template.state_ref().read().clone()).build(),
-    )
+    );
+    // PostgreSQL drivers parse the numeric prefix of version(). Match the
+    // handshake without replacing a custom version function on the template.
+    use datafusion::logical_expr::{ColumnarValue, Volatility, registry::FunctionRegistry};
+    if ctx
+        .udf("version")
+        .is_ok_and(|f| f == datafusion::functions::core::version())
+    {
+        let version = format!(
+            "PostgreSQL {} (Apache DataFusion {})",
+            pgwire::api::auth::DefaultServerParameterProvider::default().server_version,
+            ctx.state().version()
+        );
+        ctx.register_udf(datafusion::prelude::create_udf(
+            "version",
+            vec![],
+            datafusion::arrow::datatypes::DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(move |_| Ok(ColumnarValue::Scalar(version.as_str().into()))),
+        ));
+    }
+    ctx
 }
 
 /// The `SessionContext` of `client`, created from `template` on first use.
@@ -99,6 +120,9 @@ fn session_and_startup_timezone(
         .get_or_insert_with(|| ConnectionSession(Arc::new(new_connection_session(template))))
         .0
         .clone();
+    if let Some(path) = client.metadata().get("search_path") {
+        datafusion_pg_catalog::pg_catalog::current_setting::set_search_path(&session, path.clone());
+    }
     (session, startup_timezone(client).map(str::to_owned))
 }
 
@@ -111,6 +135,19 @@ pub(crate) fn startup_timezone(client: &dyn ClientInfo) -> Option<&str> {
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("timezone"))
         .map(|(_, value)| value.as_str())
+}
+
+/// Without a configured zone DataFusion plans even an explicit TIMESTAMPTZ
+/// as a naive timestamp. Use PostgreSQL's advertised default on the planner
+/// snapshot only; leave the connection and its configured functions alone.
+pub(crate) fn planning_state(ctx: &SessionContext) -> (SessionState, Arc<ConfigOptions>) {
+    let mut state = ctx.state();
+    let config = state.config_options().clone();
+    if config.execution.time_zone.is_none() {
+        state.config_mut().options_mut().execution.time_zone =
+            Some("UTC".parse().expect("valid UTC zone"));
+    }
+    (state, config)
 }
 
 /// DataFusion embeds configured UDF instances in logical plans. A view is
@@ -146,9 +183,9 @@ pub(crate) fn refresh_plan(plan: LogicalPlan, config: &ConfigOptions) -> DfResul
 /// As in SessionContext::sql, but refresh inlined views before execution.
 pub(crate) async fn sql(ctx: &SessionContext, query: &str) -> DfResult<DataFrame> {
     let plan = {
-        let state = ctx.state();
+        let (state, config) = planning_state(ctx);
         let plan = state.create_logical_plan(query).await?;
-        refresh_plan(plan, state.config_options())?
+        refresh_plan(plan, &config)?
     };
     execute_plan(ctx, plan).await
 }
