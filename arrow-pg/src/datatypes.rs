@@ -96,9 +96,8 @@ pub fn into_pg_type(arrow_type: &DataType) -> PgWireResult<Type> {
 /// Field metadata key marking an `Int32` Arrow field as a Postgres oid /
 /// oid-alias column.
 ///
-/// This is a **cross-crate contract**: the lower-level `arrow-pg` crate does
-/// not depend on `datafusion-pg-catalog`, which owns the canonical
-/// `OID_ALIAS_KEY` definition and the list of recognized alias names. The
+/// This is the canonical definition: `datafusion-pg-catalog` re-exports it
+/// and recognizes alias names through [`pg_type_for_alias_kind`]. The
 /// value names the alias kind (`oid`, `regclass`, `regtype`, ...) in
 /// lowercase and is matched case-sensitively. Unknown or missing metadata
 /// falls back to the ordinary physical Arrow type mapping (`Int32` -> `INT4`),

@@ -12,17 +12,13 @@
 
 use std::sync::Arc;
 
-use arrow_pg::datatypes::PgVectorKind;
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use arrow_pg::datatypes::{PG_CHAR_KEY, PgVectorKind};
+use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::not_impl_err;
-use datafusion::error::{DataFusionError, Result};
+use datafusion::error::Result;
 use datafusion::scalar::ScalarValue;
 
-use super::{ArrowTable, PgCatalogStaticTables};
-
-/// Canonical OID of the `pg_catalog` namespace (`PG_CATALOG_NAMESPACE`).
-const PG_CATALOG_NAMESPACE_OID: i32 = 11;
+use super::{ArrowTable, PG_CATALOG_NAMESPACE_OID, PgCatalogStaticTables};
 
 /// Return `tables` with the pgvector pieces needed for driver introspection:
 ///
@@ -36,7 +32,7 @@ pub(crate) fn with_pg_vector_support(
     let mut pg_type = Arc::new(with_field_metadata(
         &tables.pg_type,
         "typtype",
-        "pg.char",
+        PG_CHAR_KEY,
         "char",
     )?);
 
@@ -48,7 +44,9 @@ pub(crate) fn with_pg_vector_support(
                 "oid" => *scalar = ScalarValue::Int32(Some(kind.oid() as i32)),
                 "typname" => *scalar = ScalarValue::Utf8(Some(kind.name().to_string())),
                 "typtype" => *scalar = ScalarValue::Utf8(Some("b".to_string())),
-                "typnamespace" => *scalar = ScalarValue::Int32(Some(PG_CATALOG_NAMESPACE_OID)),
+                "typnamespace" => {
+                    *scalar = ScalarValue::Int32(Some(PG_CATALOG_NAMESPACE_OID as i32))
+                }
                 _ => {}
             }
         })?);
@@ -83,13 +81,11 @@ fn with_field_metadata(
         })
         .collect::<Vec<_>>();
     let new_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
-    let mut batches = Vec::with_capacity(table.data().len());
-    for batch in table.data() {
-        batches.push(
-            RecordBatch::try_new(Arc::clone(&new_schema), batch.columns().to_vec())
-                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
-        );
-    }
+    let batches = table
+        .data()
+        .iter()
+        .map(|batch| batch.clone().with_schema(Arc::clone(&new_schema)))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ArrowTable {
         schema: new_schema,
         data: batches,
@@ -111,36 +107,16 @@ fn append_row(
         .fields()
         .iter()
         .map(|field| {
-            let mut scalar = default_scalar(field.data_type())?;
+            let mut scalar = ScalarValue::new_default(field.data_type())?;
             fill(field, &mut scalar);
             scalar.to_array_of_size(1)
         })
         .collect::<Result<Vec<_>>>()?;
-    let row = RecordBatch::try_new(Arc::clone(&schema), columns)
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+    let row = RecordBatch::try_new(Arc::clone(&schema), columns)?;
     let mut data = table.data().to_vec();
     data.push(row);
     Ok(ArrowTable {
         schema: Arc::clone(&schema),
         data,
-    })
-}
-
-/// A single default [`ScalarValue`] for a catalog column of `data_type`.
-///
-/// Only the data types present in the exported `pg_type` schema are handled;
-/// anything else yields a `NotImplemented` error rather than guessing.
-fn default_scalar(data_type: &DataType) -> Result<ScalarValue> {
-    Ok(match data_type {
-        DataType::Null => ScalarValue::Null,
-        DataType::Boolean => ScalarValue::Boolean(Some(false)),
-        DataType::Int16 => ScalarValue::Int16(Some(0)),
-        DataType::Int32 => ScalarValue::Int32(Some(0)),
-        DataType::Int64 => ScalarValue::Int64(Some(0)),
-        DataType::Utf8 => ScalarValue::Utf8(Some(String::new())),
-        DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(String::new())),
-        other => {
-            return not_impl_err!("no default catalog scalar for {other:?}");
-        }
     })
 }

@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use datafusion::arrow::array::{ArrayRef, BooleanArray};
+use datafusion::common::ScalarValue;
 use datafusion::error::Result;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF};
 use datafusion::{
@@ -46,19 +44,9 @@ impl ScalarUDFImpl for PgHasPrivilegeUDF {
         self.name.as_ref()
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let args = ColumnarValue::values_to_arrays(&args.args)?;
-
-        let len = args[0].len();
-
-        // For now, always return true (full access for current user)
-        let mut builder = BooleanArray::builder(len);
-        for _ in 0..len {
-            builder.append_value(true);
-        }
-        let array: ArrayRef = Arc::new(builder.finish());
-
-        Ok(ColumnarValue::Array(array))
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // The current user is treated as having full access.
+        Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
     }
 }
 
