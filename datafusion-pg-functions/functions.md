@@ -952,7 +952,7 @@ implementation strategy in DataFusion.
 | `txid_visible_in_snapshot` | fn | ❌ | P4 | 1 | is txid visible in snapshot? |  |
 | `unicode_version` | fn | 🚧 | P3 | 1 | Unicode version used by Postgres |  |
 | `user` | fn | 🚧 | P1 | 0 | Equivalent to current_user | Alias of `current_user`. |
-| `version` | fn | ✅ | — | 1 | PostgreSQL version string | Native DataFusion |
+| `version` | fn | ✅ | — | 1 | PostgreSQL version string | Native DataFusion outside the server. The server reports the pgwire handshake version and DataFusion version. |
 
 ## System Administration Functions
 
@@ -969,7 +969,7 @@ implementation strategy in DataFusion.
 | `pg_advisory_lock` | fn | ❌ | P4 | 2 | obtain exclusive advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_lock_shared` | fn | ❌ | P4 | 2 | obtain shared advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_unlock` | fn | ❌ | P4 | 2 | release exclusive advisory lock | Advisory locks; no shared lock manager. |
-| `pg_advisory_unlock_all` | fn | ❌ | P4 | 1 | release all advisory locks | Advisory locks; no shared lock manager. |
+| `pg_advisory_unlock_all` | fn | ❌ | P4 | 1 | release all advisory locks | Accepted as a pool cleanup no-op; advisory locks are unsupported. |
 | `pg_advisory_unlock_shared` | fn | ❌ | P4 | 2 | release shared advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_xact_lock` | fn | ❌ | P4 | 2 | obtain exclusive advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_xact_lock_shared` | fn | ❌ | P4 | 2 | obtain shared advisory lock | Advisory locks; no shared lock manager. |
