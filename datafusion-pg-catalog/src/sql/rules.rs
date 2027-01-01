@@ -581,10 +581,9 @@ impl SqlStatementRewriteRule for RewritePgCatalogOperator {
 ///
 /// Because the SQL layer has no schema, this rule can only resolve casts that
 /// *explicitly* name an oid-alias type. The **implicit** form
-/// `oid_col = 'public'` (bare string vs an oid column) is not recognized here
-/// -- there's no cast in the AST to key off. Resolving that would require
-/// schema awareness (an analyzer rule + a catalog provider). In practice the
-/// only client query affected is blacklisted.
+/// `oid_col = 'public'` is not recognized here -- there's no cast in the AST
+/// to key off. `setup_pg_catalog` registers a schema-aware expression planner
+/// for implicit namespace comparisons instead.
 #[derive(Debug)]
 pub struct RewriteRegCastToSubquery {
     /// Pre-parsed `(kind -> query template)` map. Each template contains a

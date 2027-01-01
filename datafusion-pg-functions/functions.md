@@ -964,7 +964,7 @@ implementation strategy in DataFusion.
 | `brin_summarize_new_values` | fn | ❌ | P4 | 1 | brin: standalone scan new table pages |  |
 | `brin_summarize_range` | fn | ❌ | P4 | 1 | brin: standalone scan new table pages |  |
 | `convert_from` | fn | 🚧 | P4 | 1 | convert string with specified source encoding name |  |
-| `current_setting` | fn | 🚧 | P2 | 2 | SHOW X as a function, optionally no error for missing variable | Shim-able via DataFusion `SessionConfig`. |
+| `current_setting` | fn | 🔧 | — | 2 | SHOW X as a function, optionally no error for missing variable | In datafusion-pg-catalog: `search_path`, `TimeZone`, `standard_conforming_strings` only. |
 | `gin_clean_pending_list` | fn | ❌ | P4 | 1 | clean up GIN pending list | GIN index internals. |
 | `pg_advisory_lock` | fn | ❌ | P4 | 2 | obtain exclusive advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_lock_shared` | fn | ❌ | P4 | 2 | obtain shared advisory lock | Advisory locks; no shared lock manager. |

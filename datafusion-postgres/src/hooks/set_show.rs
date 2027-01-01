@@ -12,6 +12,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
     ContextModifier, Expr, ObjectName, Reset, ResetStatement, Set, Statement,
 };
+use datafusion_pg_catalog::pg_catalog::current_setting::set_search_path;
 use log::{info, warn};
 use pgwire::api::ClientInfo;
 use pgwire::api::auth::DefaultServerParameterProvider;
@@ -158,6 +159,20 @@ fn defaults(client: &dyn HookClient, ctx: &SessionContext) -> Arc<SessionDefault
         })
 }
 
+// Accept both SET search_path = 'public' and SET search_path TO "$user", public.
+fn search_path_value(values: &[Expr]) -> Option<String> {
+    let path = values
+        .iter()
+        .map(|value| match value {
+            Expr::Identifier(id) if id.quote_style.is_none() => Some(id.value.to_ascii_lowercase()),
+            Expr::Identifier(id) => Some(id.to_string()),
+            Expr::Value(v) => v.clone().into_string(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(path.join(", "))
+}
+
 fn parameter_name(name: &ObjectName) -> String {
     name.0
         .iter()
@@ -222,10 +237,23 @@ async fn try_respond_set_statements(
                 return Some(Ok(Response::Execution(Tag::new("SET"))));
             } else if CLIENT_SETTINGS.contains(&var.as_str()) && !values.is_empty() {
                 // postgres configuration variables
-                let value = values[0].clone();
-                if let Expr::Value(value) = value {
-                    let val_str = value.into_string().unwrap_or_else(|| "".to_string());
-                    client.metadata_mut().insert(var.clone(), val_str);
+                let value = if var == "search_path" {
+                    if matches!(values.as_slice(), [Expr::Identifier(id)] if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default"))
+                    {
+                        return Some(reset_settings(client, session_context, Some(&var)).await);
+                    }
+                    let Some(path) = search_path_value(values) else {
+                        return Some(Err(unsupported(statement)));
+                    };
+                    set_search_path(session_context, path.clone());
+                    Some(path)
+                } else if let Expr::Value(value) = &values[0] {
+                    Some(value.clone().into_string().unwrap_or_default())
+                } else {
+                    None
+                };
+                if let Some(value) = value {
+                    client.metadata_mut().insert(var.clone(), value);
                     if let Some((name, value)) = parameter_status_for_var(&var, &*client)
                         && let Err(e) = client
                             .send_message(PgWireBackendMessage::ParameterStatus(
@@ -349,6 +377,9 @@ async fn reset_settings(
             client.metadata_mut().remove(key);
         }
         if let Some((name, value)) = parameter_status_for_var(key, &*client) {
+            if key == "search_path" {
+                set_search_path(ctx, value.clone());
+            }
             client
                 .send_message(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
                     name, value,

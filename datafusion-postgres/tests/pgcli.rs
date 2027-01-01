@@ -129,6 +129,27 @@ const PGCLI_QUERIES: &[&str] = &[
 ];
 
 #[tokio::test]
+async fn correlated_relation_kind_predicate_uses_unique_class_oid() {
+    let service = setup_handlers();
+    let mut client = MockClient::new();
+    // The shipped pg_type only has built-ins. Exercise pgcli's predicate
+    // against a real table OID, plus an OID with no matching relation.
+    let responses = service
+        .do_query(
+            &mut client,
+            "CREATE TABLE games (id INT);
+         SELECT t.typrelid FROM (
+             SELECT oid AS typrelid FROM pg_class WHERE relname = 'games'
+             UNION ALL SELECT CAST(-1 AS INT)
+         ) t WHERE (SELECT c.relkind = 'r' FROM pg_class c WHERE c.oid = t.typrelid)",
+        )
+        .await
+        .unwrap();
+    let oid = scalar_text(responses.into_iter().next_back().unwrap()).await;
+    assert!(oid.parse::<i32>().unwrap() > 0);
+}
+
+#[tokio::test]
 pub async fn test_pgcli_startup_sql() {
     env_logger::init();
     let service = setup_handlers();

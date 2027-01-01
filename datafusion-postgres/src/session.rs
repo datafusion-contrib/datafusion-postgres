@@ -99,6 +99,9 @@ fn session_and_startup_timezone(
         .get_or_insert_with(|| ConnectionSession(Arc::new(new_connection_session(template))))
         .0
         .clone();
+    if let Some(path) = client.metadata().get("search_path") {
+        datafusion_pg_catalog::pg_catalog::current_setting::set_search_path(&session, path.clone());
+    }
     (session, startup_timezone(client).map(str::to_owned))
 }
 

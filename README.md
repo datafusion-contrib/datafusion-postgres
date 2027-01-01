@@ -41,6 +41,13 @@ the [pgwire](https://github.com/sunng87/pgwire) project.
   - [ ] PowerBI
   - [x] Grafana
 
+With `setup_pg_catalog`, clients can discover tables and columns through the
+PostgreSQL catalogs. `SET search_path` affects `SHOW` and `current_setting()`
+(for example, how Grafana qualifies table names), not DataFusion's resolution
+of unqualified tables. Relation sizes are reported as zero. Three metadata
+queries still return empty results for compatibility: psql's row policies and
+publications, and pgcli's foreign-key column lookup.
+
 ## Quick Start
 
 ### The Library `datafusion-postgres`
