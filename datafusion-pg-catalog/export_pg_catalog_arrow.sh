@@ -229,6 +229,7 @@ def pg_type_to_arrow_type(pg_type, is_nullable=True):
         'macaddr': pa.string(),
         'money': pa.decimal128(19, 2),
         'char': pa.string(),
+        '_char': pa.list_(pa.string()),  # e.g. pg_statistic_ext.stxkind
         'bpchar': pa.string(),
         'aclitem': pa.string(),
         'pg_node_tree': pa.string(),
@@ -266,13 +267,14 @@ OID_ALIAS_TYPES = {
 def select_expr(col_name, data_type):
     """Build a SELECT column expression for a column.
 
-    Columns are selected verbatim. `reg*` oid-alias columns are deliberately
+    Except for internal "char" arrays, select columns verbatim. `reg*` aliases are deliberately
     NOT cast to `::oid`: Postgres returns their display (name) form on a plain
     SELECT, which is the value we store (see pg_type_to_arrow_type). `oid`
     columns are already integers, so no cast is needed for them either.
     """
-    _ = data_type  # all columns are selected verbatim now
-    return '"' + col_name.replace('"', '""') + '"'
+    quoted = '"' + col_name.replace('"', '""') + '"'
+    # Have psycopg2 decode PostgreSQL's internal "char"[] as a list.
+    return quoted + '::text[]' if data_type == '_char' else quoted
 
 def _to_uuid_bytes(value):
     if value is None:
@@ -290,9 +292,8 @@ def convert_value(value, arrow_type):
     if value is None:
         return None
 
-    # Handle array types - convert to string representation
     if isinstance(value, (list, tuple)):
-        return str(value)
+        return value if pa.types.is_list(arrow_type) else str(value)
 
     # Handle decimal types
     if isinstance(arrow_type, pa.lib.Decimal128Type) and isinstance(value, Decimal):
@@ -377,7 +378,7 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
         cur.execute("""
             SELECT
                 c.column_name,
-                c.data_type,
+                CASE WHEN c.udt_name = '_char' THEN c.udt_name ELSE c.data_type END,
                 c.is_nullable,
                 c.column_default,
                 pgd.description as column_comment
@@ -427,7 +428,7 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
 
         arrow_schema = pa.schema(arrow_fields)
 
-        # Fetch all data. Columns are selected verbatim; reg* oid-alias columns
+        # Fetch all data. The reg* oid-alias columns
         # keep their Postgres display (name) form, matching their stored Arrow
         # string type (see select_expr / pg_type_to_arrow_type).
         select_cols = ", ".join(

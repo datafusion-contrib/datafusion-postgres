@@ -2,13 +2,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
+use async_trait::async_trait;
 use datafusion::arrow::array::{
     ArrayRef, BooleanArray, Float64Array, Int16Array, Int32Array, RecordBatch, StringArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::{Constraint, Constraints};
 use datafusion::datasource::TableType;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::Expr;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
 use postgres_types::Oid;
@@ -19,6 +24,50 @@ use tokio::sync::RwLock;
 use crate::pg_catalog::catalog_info::{CatalogInfo, table_type_to_string};
 
 use super::{OidCacheKey, resolve_oid};
+
+/// `StreamingTable` doesn't expose keys. Each relation gets a distinct OID
+/// from the shared counter, so `WHERE c.oid = outer.typrelid` (pgcli) returns
+/// at most one row. Give DataFusion that proof for scalar subqueries.
+#[derive(Debug)]
+pub(super) struct PgClassProvider {
+    inner: Arc<dyn TableProvider>,
+    constraints: Constraints,
+}
+
+impl PgClassProvider {
+    pub(super) fn try_new(inner: Arc<dyn TableProvider>) -> Result<Self> {
+        let oid = inner.schema().index_of("oid")?;
+        Ok(Self {
+            inner,
+            constraints: Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![oid])]),
+        })
+    }
+}
+
+#[async_trait]
+impl TableProvider for PgClassProvider {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.inner.table_type()
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        Some(&self.constraints)
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.inner.scan(state, projection, filters, limit).await
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PgClassTable<C> {
