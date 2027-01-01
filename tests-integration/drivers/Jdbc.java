@@ -1,4 +1,6 @@
+import java.math.BigDecimal;
 import java.sql.*;
+import java.time.LocalDateTime;
 import java.util.*;
 
 class Jdbc {
@@ -35,6 +37,26 @@ class Jdbc {
                  var fk = db.getImportedKeys(null, "public", "sample");
                  var indexes = db.getIndexInfo(null, "public", "sample", false, false)) {
                 assert !pk.next() && !fk.next() && !indexes.next();
+            }
+            var amount = new BigDecimal("-123.456");
+            var ts = LocalDateTime.parse("2025-01-02T03:04:05.123456");
+            var uuid = UUID.fromString("12345678-1234-5678-9012-345678901234");
+            var ids = new Integer[]{-7, null, 42};
+            try (var stmt = conn.prepareStatement(
+                    "SELECT ?::numeric(12,3), ?::timestamp, ?::uuid, ?::json, ?::int4[]")) {
+                stmt.setBigDecimal(1, amount);
+                stmt.setObject(2, ts);
+                stmt.setObject(3, uuid);
+                stmt.setString(4, "{\"ok\":true}");
+                stmt.setArray(5, conn.createArrayOf("int4", ids));
+                try (var rs = stmt.executeQuery()) {
+                    assert rs.next();
+                    assert rs.getBigDecimal(1).equals(amount);
+                    assert rs.getObject(2, LocalDateTime.class).equals(ts);
+                    assert rs.getObject(3, UUID.class).equals(uuid);
+                    assert rs.getString(4).equals("{\"ok\":true}");
+                    assert Arrays.equals((Integer[])rs.getArray(5).getArray(), ids);
+                }
             }
             try (var stmt = conn.prepareStatement("SELECT name, value FROM sample WHERE id = ?")) {
                 for (int i = 1; i <= 2; i++) {

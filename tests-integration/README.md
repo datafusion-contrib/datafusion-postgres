@@ -42,10 +42,12 @@ This directory contains comprehensive integration tests for the DataFusion Postg
 - **Shared catalog** - Tables created or written through one connection are visible to others
 - **Startup `TimeZone`** - A zone sent at startup (as JDBC does, via a raw client here since libpq rejects it) is reported and applied to that connection
 
-## Real driver tests (opt-in)
+## Real driver tests
 
 `drivers/test_drivers.py` starts a disposable CLI on a free loopback port,
-creates a small typed table, and uses the unmodified PostgreSQL drivers:
+creates a small typed table and tests six unmodified drivers. Each test binds
+and reads back `numeric`, timestamp, UUID, JSON and integer array values.
+Additional checks include:
 
 - SQLAlchemy 2 + psycopg 3: full `MetaData.reflect`, schema filtering, column
   types and nullability, key/index discovery, binding and savepoint recovery.
@@ -53,9 +55,13 @@ creates a small typed table, and uses the unmodified PostgreSQL drivers:
   plus a reused server-prepared statement.
 - Npgsql: bootstrap type loading, `GetSchema` for tables and columns, and
   both pooled reset paths (with and without prepared statements).
-- asyncpg: prepared statement types, binary rows, text arrays and pool reset.
+- asyncpg: prepared statement types, recursive integer array codec discovery,
+  binary rows, empty and nullable arrays, timezone-aware timestamps and pool reset.
+- SQLx: prepared statement metadata, nullable results and single-connection pool reuse.
+- pgx: inferred parameter and result OIDs, named statements and pool reuse.
 
-From the repository root, with `uv`, a JDK (17+), and the .NET 10 SDK:
+From the repository root, with stable Rust, `uv`, a JDK (17+), the .NET 10 SDK
+and Go 1.25+:
 
 ```bash
 cargo build --locked -p datafusion-postgres-cli
@@ -64,14 +70,17 @@ curl -4fsSL https://repo.maven.apache.org/maven2/org/postgresql/postgresql/42.7.
 uv run --script tests-integration/drivers/test_drivers.py
 ```
 
-Pass e.g. `Drivers.test_sqlalchemy` to run a single test without Java or .NET.
-Python and .NET dependencies are pinned in the scripts. This suite is separate
-from `test.sh` so the default integration tests do not require either SDK.
+Pass e.g. `Drivers.test_asyncpg` to run just the asyncpg test without Java,
+.NET or Go. Python and .NET dependencies are pinned in the scripts. The Go
+and Rust clients have separate modules and lockfiles under `drivers/`. This
+suite remains separate from `test.sh` so the other integration jobs don't need
+the extra toolchains.
 
 These tests cover discovery and querying, not write transactions. Like the
 existing transaction hooks, savepoints track protocol state only and **do not
-undo writes**. The example table has no constraints or indexes. asyncpg's
-recursive type discovery for e.g. `int4[]` is not supported.
+undo writes**. The example table has no constraints or indexes. PostgreSQL
+JIT is always off; `set_config` can disable or reset `jit`, not enable it or
+change arbitrary session settings.
 
 ## Key Features Tested
 

@@ -1,6 +1,7 @@
 #:package Npgsql@10.0.4
 using System.Data;
 using Npgsql;
+using NpgsqlTypes;
 
 static void Check(bool condition, string message)
 {
@@ -31,6 +32,27 @@ for (int i = 1; i <= 2; i++)
     Check(conn.ProcessID == pid, "Connection was replaced");
     await using var show = new NpgsqlCommand("SHOW search_path", conn);
     Check((string?)await show.ExecuteScalarAsync() == "public", "Leaked search_path");
+    if (i == 1)
+    {
+        var ts = new DateTime(2025, 1, 2, 3, 4, 5, 123, 456, DateTimeKind.Utc);
+        var uuid = Guid.Parse("12345678-1234-5678-9012-345678901234");
+        int?[] ids = [-7, null, 42];
+        await using var typed = new NpgsqlCommand(
+            "SELECT $1::numeric(12,3), $2::timestamptz, $3::uuid, $4::json, $5::int4[]", conn);
+        typed.Parameters.AddWithValue(-123.456m);
+        typed.Parameters.AddWithValue(ts);
+        typed.Parameters.AddWithValue(uuid);
+        typed.Parameters.AddWithValue(NpgsqlDbType.Json, "{\"ok\":true}");
+        typed.Parameters.AddWithValue(ids);
+        await typed.PrepareAsync();
+        await using var result = await typed.ExecuteReaderAsync();
+        Check(await result.ReadAsync(), "Missing typed row");
+        Check(result.GetDecimal(0) == -123.456m, "Wrong numeric");
+        Check(result.GetDateTime(1) == ts && result.GetDateTime(1).Kind == DateTimeKind.Utc, "Wrong timestamptz");
+        Check(result.GetGuid(2) == uuid, "Wrong uuid");
+        Check(result.GetString(3) == "{\"ok\":true}", "Wrong JSON");
+        Check(result.GetFieldValue<int?[]>(4).SequenceEqual(ids), "Wrong int4[]");
+    }
     await using var cmd = new NpgsqlCommand("SELECT name, value FROM sample WHERE id = $1", conn);
     cmd.Parameters.AddWithValue(i);
     await cmd.PrepareAsync();

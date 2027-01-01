@@ -5,12 +5,16 @@
 """Exercise actual drivers against one disposable CLI, not captured SQL."""
 
 import asyncio
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import time
 import unittest
+from uuid import UUID
 
 import asyncpg
 import psycopg
@@ -28,9 +32,9 @@ class Drivers(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             cls.port = str(sock.getsockname()[1])
         cls.url = f"postgresql://postgres@127.0.0.1:{cls.port}/datafusion"
-        target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+        cls.target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
         server = subprocess.Popen(
-            [target / "debug/datafusion-postgres-cli", "--host", "127.0.0.1", "-p", cls.port]
+            [cls.target / "debug/datafusion-postgres-cli", "--host", "127.0.0.1", "-p", cls.port]
         )
         cls.addClassCleanup(server.wait, timeout=10)
         cls.addClassCleanup(server.terminate)
@@ -85,6 +89,18 @@ class Drivers(unittest.TestCase):
                 with conn.begin_nested():
                     conn.exec_driver_sql("SELECT * FROM missing")
             self.assertEqual(conn.execute(stmt, {"id": 2}).one(), (2, "two", None))
+            typed = sa.text(
+                "SELECT CAST(:amount AS numeric(12,3)), CAST(:ts AS timestamp), "
+                "CAST(:id AS uuid), CAST(:doc AS json), CAST(:ids AS int4[])"
+            ).bindparams(sa.bindparam("doc", type_=sa.JSON))
+            values = {
+                "amount": Decimal("-123.456"),
+                "ts": datetime(2025, 1, 2, 3, 4, 5, 123456),
+                "id": UUID("12345678-1234-5678-9012-345678901234"),
+                "doc": {"ok": True, "n": [1, None]},
+                "ids": [-7, None, 42],
+            }
+            self.assertEqual(conn.execute(typed, values).one(), tuple(values.values()))
 
     def test_asyncpg(self):
         async def exercise():
@@ -101,6 +117,38 @@ class Drivers(unittest.TestCase):
                         await conn.fetchval("SELECT ARRAY['one', 'two']"), ["one", "two"]
                     )
                     self.assertIsNone(await conn.fetchval("SELECT $1::text", None))
+                    # A fresh connection must load the binary array codec from the
+                    # server's catalogs. Do not pre-register codecs in the test.
+                    self.assertEqual(await conn.fetchval("SELECT ARRAY[1,2,3]"), [1, 2, 3])
+                    stmt = await conn.prepare("SELECT $1::int4[] AS ids")
+                    self.assertEqual(stmt.get_parameters()[0].oid, 1007)
+                    self.assertEqual(stmt.get_attributes()[0].type.oid, 1007)
+                    for ids in ([-7, None, 42], [], None):
+                        self.assertEqual(await stmt.fetchval(ids), ids)
+                    stmt = await conn.prepare("SELECT $1::oid[] AS ids")
+                    self.assertEqual(stmt.get_parameters()[0].oid, 1028)
+                    self.assertEqual(stmt.get_attributes()[0].type.oid, 1028)
+                    ids = [23, 2**32 - 1, None]
+                    self.assertEqual(await stmt.fetchval(ids), ids)
+                    with self.assertRaisesRegex(asyncpg.PostgresError, "JIT is not available"):
+                        await conn.fetchval("SELECT set_config('jit', 'on', false)")
+                    self.assertEqual(await conn.fetchval("SELECT current_setting('jit')"), "off")
+                    ts = datetime(2025, 1, 2, 3, 4, 5, 123456)
+                    values = (
+                        Decimal("-123.456"),
+                        ts,
+                        ts.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))),
+                        UUID("12345678-1234-5678-9012-345678901234"),
+                        json.dumps({"ok": True, "n": [1, None]}),
+                    )
+                    stmt = await conn.prepare(
+                        "SELECT $1::numeric(12,3), $2::timestamp, $3::timestamptz, "
+                        "$4::uuid, $5::json"
+                    )
+                    oids = [1700, 1114, 1184, 2950, 114]
+                    self.assertEqual([t.oid for t in stmt.get_parameters()], oids)
+                    self.assertEqual([a.type.oid for a in stmt.get_attributes()], oids)
+                    self.assertEqual(tuple(await stmt.fetchrow(*values)), values)
                     await conn.execute("SET search_path = 'pgtest'")
                     self.assertEqual(await conn.fetchval("SHOW search_path"), "pgtest")
                 async with pool.acquire() as conn:
@@ -109,6 +157,25 @@ class Drivers(unittest.TestCase):
                     self.assertEqual(await conn.fetchval("SELECT count(*) FROM sample"), 2)
 
         asyncio.run(exercise())
+
+    def test_sqlx(self):
+        subprocess.run(
+            [
+                "cargo", "run", "--locked", "--target-dir", self.target / "drivers/rust",
+                "--", self.url,
+            ],
+            cwd=HERE / "sqlx",
+            check=True,
+            timeout=600,
+        )
+
+    def test_pgx(self):
+        subprocess.run(
+            ["go", "run", "-mod=readonly", ".", self.url],
+            cwd=HERE / "pgx",
+            check=True,
+            timeout=180,
+        )
 
     def test_pgjdbc(self):
         subprocess.run(
