@@ -35,10 +35,10 @@ use crate::hooks::QueryHook;
 use crate::hooks::cursor::CursorStatementHook;
 use crate::hooks::set_show::{SetShowHook, session_time_zone};
 use crate::hooks::transactions::TransactionStatementHook;
-use crate::session::{execute_plan, refresh_plan, session_for, startup_timezone};
+use crate::session::{execute_plan, planning_state, refresh_plan, session_for, startup_timezone};
 use crate::{client, planner};
 use arrow_pg::datatypes::df;
-use arrow_pg::datatypes::{arrow_schema_to_pg_fields, into_pg_type};
+use arrow_pg::datatypes::into_pg_type;
 use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 
 /// Simple startup handler that does no authentication
@@ -569,9 +569,7 @@ fn check_cached_schema(cached: &LogicalPlan, current: &LogicalPlan) -> PgWireRes
     if cached.schema() == current.schema() {
         return Ok(());
     }
-    let fields = |p: &LogicalPlan| {
-        arrow_schema_to_pg_fields(p.schema().as_arrow(), &Format::UnifiedText, None)
-    };
+    let fields = |p: &LogicalPlan| df::plan_to_pg_fields(p, &Format::UnifiedText, None);
     if fields(cached)?
         .iter()
         .map(FieldInfo::datatype)
@@ -663,8 +661,6 @@ impl QueryParser for Parser {
         let query = statement.to_string();
 
         let context = session_for(&self.session_template, client).await?;
-        let state = context.state();
-
         for hook in &self.query_hooks {
             if let Some(logical_plan) = hook
                 .handle_extended_parse_query(&statement, &context, client)
@@ -674,10 +670,11 @@ impl QueryParser for Parser {
             }
         }
 
+        let (state, config) = planning_state(&context);
         let logical_plan = state
             .statement_to_plan(Statement::Statement(Box::new(statement.clone())))
             .await
-            .and_then(|plan| refresh_plan(plan, state.config_options()))
+            .and_then(|plan| refresh_plan(plan, &config))
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         // The EXECUTE statement itself has an empty schema. DataFusion's
         // EXECUTE just binds the stored plan into a lazy DataFrame, which
@@ -711,9 +708,8 @@ impl QueryParser for Parser {
     ) -> PgWireResult<Vec<FieldInfo>> {
         if let (_, Some((_, plan))) = stmt {
             if !matches!(plan, LogicalPlan::Ddl(_) | LogicalPlan::Dml(_)) {
-                let schema = plan.schema();
-                let fields = arrow_schema_to_pg_fields(
-                    schema.as_arrow(),
+                let fields = df::plan_to_pg_fields(
+                    plan,
                     column_format.unwrap_or(&Format::UnifiedText),
                     None,
                 )?;

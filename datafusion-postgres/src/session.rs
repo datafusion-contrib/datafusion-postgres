@@ -31,7 +31,7 @@ use std::sync::Arc;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result as DfResult;
-use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan, Statement};
 use datafusion::prelude::{DataFrame, SessionContext};
 use log::warn;
@@ -137,6 +137,19 @@ pub(crate) fn startup_timezone(client: &dyn ClientInfo) -> Option<&str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// Without a configured zone DataFusion plans even an explicit TIMESTAMPTZ
+/// as a naive timestamp. Use PostgreSQL's advertised default on the planner
+/// snapshot only; leave the connection and its configured functions alone.
+pub(crate) fn planning_state(ctx: &SessionContext) -> (SessionState, Arc<ConfigOptions>) {
+    let mut state = ctx.state();
+    let config = state.config_options().clone();
+    if config.execution.time_zone.is_none() {
+        state.config_mut().options_mut().execution.time_zone =
+            Some("UTC".parse().expect("valid UTC zone"));
+    }
+    (state, config)
+}
+
 /// DataFusion embeds configured UDF instances in logical plans. A view is
 /// inlined from its creator's plan, and a prepared plan can outlive a SET.
 /// Refresh those instances without re-parsing SQL or changing table bindings.
@@ -170,9 +183,9 @@ pub(crate) fn refresh_plan(plan: LogicalPlan, config: &ConfigOptions) -> DfResul
 /// As in SessionContext::sql, but refresh inlined views before execution.
 pub(crate) async fn sql(ctx: &SessionContext, query: &str) -> DfResult<DataFrame> {
     let plan = {
-        let state = ctx.state();
+        let (state, config) = planning_state(ctx);
         let plan = state.create_logical_plan(query).await?;
-        refresh_plan(plan, state.config_options())?
+        refresh_plan(plan, &config)?
     };
     execute_plan(ctx, plan).await
 }

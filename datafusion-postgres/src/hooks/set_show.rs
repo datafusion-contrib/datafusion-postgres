@@ -664,6 +664,7 @@ async fn try_respond_show_statements(
         ["standard_conforming_strings"] => {
             Some(mock_show_response("standard_conforming_strings", "on").map(Response::Query))
         }
+        ["jit"] => Some(mock_show_response("jit", "off").map(Response::Query)),
         ["server_version"] => {
             let version = DefaultServerParameterProvider::default().server_version;
             Some(mock_show_response("server_version", &version).map(Response::Query))

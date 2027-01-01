@@ -48,6 +48,43 @@ pub(super) fn udf() -> ScalarUDF {
     .into()
 }
 
+/// DataFusion has no PostgreSQL JIT. Disabling it for type discovery is
+/// idempotent; do not claim other configuration changes have taken effect.
+pub(super) fn set_config() -> ScalarUDF {
+    datafusion::prelude::create_udf(
+        "set_config",
+        vec![DataType::Utf8, DataType::Utf8, DataType::Boolean],
+        DataType::Utf8,
+        Volatility::Volatile,
+        Arc::new(|args| {
+            let arrays = ColumnarValue::values_to_arrays(args)?;
+            let mut result = StringBuilder::new();
+            for (key, value) in arrays[0]
+                .as_string::<i32>()
+                .iter()
+                .zip(arrays[1].as_string::<i32>())
+            {
+                match key {
+                    Some(key) if key.eq_ignore_ascii_case("jit") => {
+                        if value.is_some_and(|v| {
+                            !matches!(
+                                v.to_ascii_lowercase().as_str(),
+                                "off" | "false" | "no" | "0"
+                            )
+                        }) {
+                            return exec_err!("PostgreSQL JIT is not available");
+                        }
+                        result.append_value("off");
+                    }
+                    Some(key) => return exec_err!("unsupported set_config parameter \"{key}\""),
+                    None => return exec_err!("configuration parameter name cannot be null"),
+                }
+            }
+            Ok(ColumnarValue::Array(Arc::new(result.finish())))
+        }),
+    )
+}
+
 impl ScalarUDFImpl for CurrentSetting {
     fn name(&self) -> &str {
         "current_setting"
@@ -86,6 +123,7 @@ impl ScalarUDFImpl for CurrentSetting {
                         .map_or("UTC", |zone| zone.as_str()),
                 ),
                 "standard_conforming_strings" => result.append_value("on"),
+                "jit" => result.append_value("off"),
                 _ if missing_ok.is_some_and(|v| v.value(i)) => result.append_null(),
                 _ => return exec_err!("unrecognized configuration parameter \"{name}\""),
             }

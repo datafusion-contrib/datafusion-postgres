@@ -82,10 +82,10 @@ implementation strategy in DataFusion.
 | [Merge Support](#functions-merge-support) | 1 | 0 | 0 | 0 | 0 | 0 | 0+0 | 1 |
 | [Statistics Information](#functions-statistics) | 1 | 0 | 0 | 0 | 0 | 0 | 0+0 | 1 |
 | [System Information](#functions-info) | 143 | 1 | 18 | 1 | 8 | 52 | 0+0 | 63 |
-| [System Administration](#functions-admin) | 105 | 0 | 2 | 0 | 5 | 0 | 0+0 | 98 |
+| [System Administration](#functions-admin) | 105 | 0 | 3 | 0 | 4 | 0 | 0+0 | 98 |
 | [Trigger](#functions-trigger) | 3 | 0 | 0 | 0 | 0 | 0 | 0+0 | 3 |
 | [Event Trigger](#functions-event-triggers) | 5 | 0 | 0 | 0 | 0 | 0 | 0+0 | 5 |
-| **TOTAL** | **768** | **198** | **61** | **4** | **66** | **63** | **21** | **371** |
+| **TOTAL** | **768** | **198** | **62** | **4** | **65** | **63** | **21** | **371** |
 
 ---
 
@@ -964,7 +964,7 @@ implementation strategy in DataFusion.
 | `brin_summarize_new_values` | fn | ❌ | P4 | 1 | brin: standalone scan new table pages |  |
 | `brin_summarize_range` | fn | ❌ | P4 | 1 | brin: standalone scan new table pages |  |
 | `convert_from` | fn | 🚧 | P4 | 1 | convert string with specified source encoding name |  |
-| `current_setting` | fn | 🔧 | — | 2 | SHOW X as a function, optionally no error for missing variable | In datafusion-pg-catalog: `search_path`, `TimeZone`, `standard_conforming_strings` only. |
+| `current_setting` | fn | 🔧 | — | 2 | SHOW X as a function, optionally no error for missing variable | In datafusion-pg-catalog: `search_path`, `TimeZone`, `standard_conforming_strings` and `jit` (always off). |
 | `gin_clean_pending_list` | fn | ❌ | P4 | 1 | clean up GIN pending list | GIN index internals. |
 | `pg_advisory_lock` | fn | ❌ | P4 | 2 | obtain exclusive advisory lock | Advisory locks; no shared lock manager. |
 | `pg_advisory_lock_shared` | fn | ❌ | P4 | 2 | obtain shared advisory lock | Advisory locks; no shared lock manager. |
@@ -1064,7 +1064,7 @@ implementation strategy in DataFusion.
 | `pg_wal_replay_resume` | fn | ❌ | P4 | 1 | resume wal replay, if it was paused | WAL replay. |
 | `pg_walfile_name` | fn | ❌ | P4 | 1 | wal filename, given a wal location | WAL. |
 | `pg_walfile_name_offset` | fn | ❌ | P4 | 1 | wal filename and byte offset, given a wal location | WAL. |
-| `set_config` | fn | 🚧 | P2 | 1 | SET X as a function | Shim-able via DataFusion `SessionConfig`. |
+| `set_config` | fn | 🔧 | — | 1 | SET X as a function | In datafusion-pg-catalog: only disabling or resetting `jit` is supported. |
 
 ## Trigger Functions
 

@@ -13,6 +13,7 @@ use super::rules::FixArrayLiteral;
 use super::rules::FixVersionColumnName;
 use super::rules::PostgresExpressions;
 use super::rules::PrependUnqualifiedPgTableName;
+use super::rules::RecursiveLookup;
 use super::rules::RemoveSubqueryFromProjection;
 use super::rules::RewritePgCatalogOperator;
 use super::rules::RewriteRegCastToSubquery;
@@ -199,6 +200,7 @@ impl PostgresCompatibilityParser {
             Arc::new(StripCollate),
             Arc::new(RewritePgCatalogOperator),
             Arc::new(PostgresExpressions),
+            Arc::new(RecursiveLookup),
             // Resolve forward oid-alias casts (`'x'::regclass`, ...) to oid
             // values BEFORE RemoveSubqueryFromProjection runs, so the
             // emitted scalar subqueries it produces get its LIMIT 1 stamp.

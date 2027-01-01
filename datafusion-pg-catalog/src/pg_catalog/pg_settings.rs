@@ -59,6 +59,7 @@ impl PgSettingsView {
         let data = [
             ("standard_conforming_strings", "on"),
             ("max_index_keys", "32"),
+            ("jit", "off"),
         ];
 
         for (setting_name, setting_val) in data {

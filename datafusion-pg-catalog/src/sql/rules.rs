@@ -5,6 +5,9 @@ use std::ops::ControlFlow;
 
 use crate::pg_catalog::PG_CATALOG_TABLES;
 
+mod recursive_lookup;
+pub use recursive_lookup::RecursiveLookup;
+
 use datafusion::sql::sqlparser::ast::Array;
 use datafusion::sql::sqlparser::ast::ArrayElemTypeDef;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
@@ -12,6 +15,7 @@ use datafusion::sql::sqlparser::ast::CastKind;
 use datafusion::sql::sqlparser::ast::DataType;
 use datafusion::sql::sqlparser::ast::Expr;
 use datafusion::sql::sqlparser::ast::Function;
+use datafusion::sql::sqlparser::ast::FunctionArgumentClause;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
 use datafusion::sql::sqlparser::ast::Ident;
@@ -374,6 +378,14 @@ impl SqlStatementRewriteRule for StripCallableQualifier {
 pub struct CurrentSchemaToFunctionCall;
 
 fn function_call(name: &str, args: Vec<Expr>) -> Expr {
+    function_call_with_clauses(name, args, vec![])
+}
+
+fn function_call_with_clauses(
+    name: &str,
+    args: Vec<Expr>,
+    clauses: Vec<FunctionArgumentClause>,
+) -> Expr {
     use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr};
     Expr::Function(Function {
         name: ObjectName::from(vec![Ident::new(name)]),
@@ -383,7 +395,7 @@ fn function_call(name: &str, args: Vec<Expr>) -> Expr {
                 .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
                 .collect(),
             duplicate_treatment: None,
-            clauses: vec![],
+            clauses,
         }),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,

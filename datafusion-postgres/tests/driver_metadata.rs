@@ -1,6 +1,101 @@
 //! Driver metadata discovery on a live catalog.
 use datafusion_postgres::testing::{MockClient, row_texts, scalar_text, setup_handlers};
+use pgwire::api::Type;
 use pgwire::api::query::SimpleQueryHandler;
+use pgwire::api::results::Response;
+
+#[tokio::test]
+async fn recursive_catalog_lookup_keeps_seeds_separate_and_returns_null_for_missing_keys() {
+    let service = setup_handlers();
+    let mut client = MockClient::new();
+    // Walk array element links, not the domain links used by asyncpg. Selecting
+    // the seed instead of the last element would return 1007 and 1009.
+    let mut responses = SimpleQueryHandler::do_query(
+        &service,
+        &mut client,
+        "SELECT t.id, (WITH RECURSIVE elements(item, lvl) AS (
+            SELECT s.oid AS item, 0 AS lvl FROM pg_type s WHERE s.oid = t.id
+            UNION ALL
+            SELECT k.typelem, p.lvl + 1 FROM pg_type k, elements p
+            WHERE k.oid = p.item AND k.typelem <> 0
+         ) SELECT item FROM elements ORDER BY lvl DESC LIMIT 1) AS base
+         FROM (VALUES (1007::int4), (1009::int4), (0::int4)) t(id) ORDER BY t.id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        row_texts(responses.pop().unwrap()).await,
+        vec![
+            vec![Some("0".into()), None],
+            vec![Some("1007".into()), Some("23".into())],
+            vec![Some("1009".into()), Some("25".into())],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn oid_arrays_and_casts_have_distinct_wire_types() {
+    let service = setup_handlers();
+    let mut client = MockClient::new();
+    let responses = SimpleQueryHandler::do_query(
+        &service,
+        &mut client,
+        "SELECT ARRAY[23,25]::pg_catalog.oid[] AS ids, ARRAY[4,-1]::int4[] AS nums, oid::text AS label
+         FROM pg_type WHERE oid = 23;
+         SELECT array_agg(oid ORDER BY oid) AS ids, array_agg(typlen::int4 ORDER BY oid) AS nums
+         FROM pg_type WHERE oid IN (23,25);
+         SELECT '2025-01-02 00:00:00'::timestamp AS naive, '2025-01-02 00:00:00+01'::timestamptz AS aware",
+    ).await.unwrap();
+    let types = |r: &Response| {
+        let Response::Query(query) = r else {
+            panic!("expected query")
+        };
+        query
+            .row_schema()
+            .iter()
+            .map(|f| f.datatype().clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        types(&responses[0]),
+        [Type::OID_ARRAY, Type::INT4_ARRAY, Type::TEXT]
+    );
+    assert_eq!(types(&responses[1]), [Type::OID_ARRAY, Type::INT4_ARRAY]);
+    assert_eq!(types(&responses[2]), [Type::TIMESTAMP, Type::TIMESTAMPTZ]);
+    let mut iter = responses.into_iter();
+    assert_eq!(
+        row_texts(iter.next().unwrap()).await,
+        vec![vec![
+            Some("{23,25}".into()),
+            Some("{4,-1}".into()),
+            Some("23".into())
+        ]]
+    );
+    assert_eq!(
+        row_texts(iter.next().unwrap()).await,
+        vec![vec![Some("{23,25}".into()), Some("{4,-1}".into())]]
+    );
+    assert_eq!(row_texts(iter.next().unwrap()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn jit_is_consistently_disabled() {
+    let service = setup_handlers();
+    let mut client = MockClient::new();
+    let responses = SimpleQueryHandler::do_query(
+        &service,
+        &mut client,
+        "SHOW jit; SELECT setting FROM pg_settings WHERE name = 'jit';
+         SELECT current_setting('JIT'); SELECT set_config('jit','off',false);
+         SELECT set_config('JIT', NULL, true)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(responses.len(), 5);
+    for response in responses {
+        assert_eq!(scalar_text(response).await, "off");
+    }
+}
 
 #[tokio::test]
 async fn catalog_arrays_and_regproc_comparisons_return_values_not_just_empty_results() {

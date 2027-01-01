@@ -276,6 +276,11 @@ pub fn pg_type_for_alias_kind(kind: &str) -> Option<Type> {
 /// `INT4`).
 fn pg_alias_type(field: &Field) -> Option<Type> {
     let kind = field.metadata().get(PG_OID_ALIAS_KEY)?;
+    // DataFusion can propagate source metadata through casts. In particular,
+    // `oid::text` must not advertise a binary 4-byte OID for a string result.
+    if kind == "oid" && field.data_type() != &DataType::Int32 {
+        return None;
+    }
     pg_type_for_alias_kind(kind.as_str())
 }
 
@@ -320,6 +325,7 @@ fn array_pg_type(element: &Type) -> Option<Type> {
         Type::BOOL => Type::BOOL_ARRAY,
         Type::INT2 => Type::INT2_ARRAY,
         Type::INT4 => Type::INT4_ARRAY,
+        Type::OID => Type::OID_ARRAY,
         Type::INT8 => Type::INT8_ARRAY,
         Type::NUMERIC => Type::NUMERIC_ARRAY,
         Type::FLOAT4 => Type::FLOAT4_ARRAY,
@@ -449,6 +455,16 @@ mod tests {
         // information and is reported as `text[]`.
         let ty = DataType::List(Arc::new(Field::new_list_field(DataType::Null, true)));
         assert_eq!(into_pg_type(&ty).unwrap(), Type::TEXT_ARRAY);
+    }
+
+    #[test]
+    fn oid_array_is_distinct_from_int4_array() {
+        let ty = DataType::List(oid_alias_field("oid"));
+        assert_eq!(into_pg_type(&ty).unwrap(), Type::OID_ARRAY);
+        assert_eq!(
+            into_pg_type(&DataType::new_list(DataType::Int32, true)).unwrap(),
+            Type::INT4_ARRAY
+        );
     }
 
     #[test]

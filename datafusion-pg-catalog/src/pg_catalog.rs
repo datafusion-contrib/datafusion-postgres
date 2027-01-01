@@ -1049,6 +1049,7 @@ where
     session_context.register_udf(create_current_schema_udf());
     session_context.register_udf(create_current_schemas_udf());
     session_context.register_udf(current_setting::udf());
+    session_context.register_udf(current_setting::set_config());
     //    session_context.register_udf(create_version_udf());
     session_context.register_udf(create_pg_get_userbyid_udf());
     session_context.register_udf(has_privilege_udf::create_has_privilege_udf(
