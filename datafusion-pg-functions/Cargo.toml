@@ -67,7 +67,7 @@ array = []
 # Range / Multirange Functions and Operators
 range = []
 # JSON / JSONB Functions and Operators
-json = []
+json = ["dep:arrow-schema", "dep:serde", "dep:serde_json"]
 # Network Address Functions and Operators
 network = []
 # Text Search Functions
@@ -98,6 +98,9 @@ regex = { version = "1", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 icu_properties = { version = "2.1", optional = true }
 icu_casemap = { version = "2", optional = true }
+arrow-schema = { workspace = true, features = ["canonical_extension_types"], optional = true }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
 [dev-dependencies]
 async-trait = "0.1"
 datafusion = { workspace = true, features = ["nested_expressions"] }
@@ -108,4 +111,4 @@ tokio = { workspace = true, features = ["macros", "rt", "fs"] }
 [[test]]
 name = "sqllogictest"
 path = "tests/sqllogictest.rs"
-required-features = ["math", "string", "datetime"]
+required-features = ["math", "string", "datetime", "json"]
