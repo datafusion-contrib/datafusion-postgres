@@ -9,10 +9,10 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveBuilder};
-use datafusion::arrow::datatypes::{
-    DataType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
-};
-use datafusion::common::{Result, exec_err, plan_err};
+use datafusion::arrow::datatypes::{IntervalMonthDayNano, IntervalMonthDayNanoType};
+use datafusion::common::types::{logical_interval_mdn, logical_string};
+use datafusion::common::{Result, exec_err};
+use datafusion::logical_expr::{Coercion, Signature, TypeSignatureClass, Volatility};
 
 /// Nanoseconds in one 24-hour day (PostgreSQL `USECS_PER_DAY`, in nanoseconds).
 pub(crate) const NANOS_PER_DAY: i64 = 86_400 * 1_000_000_000;
@@ -23,17 +23,20 @@ pub(crate) const DAYS_PER_MONTH: i32 = 30;
 /// The error PostgreSQL raises when an interval field overflows.
 pub(crate) const OUT_OF_RANGE: &str = "interval out of range";
 
-const MONTH_DAY_NANO: DataType = DataType::Interval(IntervalUnit::MonthDayNano);
-
-/// `coerce_types` for a function taking one interval of any Arrow unit, or a
-/// NULL literal: Arrow casts `YearMonth` and `DayTime` to `MonthDayNano`
-/// losslessly.
-pub(crate) fn coerce_single_interval(name: &str, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-    match arg_types {
-        [DataType::Interval(_) | DataType::Null] => Ok(vec![MONTH_DAY_NANO]),
-        [other] => plan_err!("{name} expects an interval argument, got {other}"),
-        _ => plan_err!("{name} requires 1 argument, got {}", arg_types.len()),
-    }
+/// The signature of a function taking one interval: every Arrow interval
+/// unit casts losslessly to `MonthDayNano`, and a string (e.g. an untyped
+/// literal such as `'35 days'`) is parsed as an interval, as in PostgreSQL.
+pub(crate) fn single_interval_signature() -> Signature {
+    Signature::coercible(
+        vec![Coercion::new_implicit_native(
+            logical_interval_mdn(),
+            vec![
+                TypeSignatureClass::Interval,
+                TypeSignatureClass::Native(logical_string()),
+            ],
+        )],
+        Volatility::Immutable,
+    )
 }
 
 /// Apply `f(months, days, nanoseconds)` to every non-null element of an
@@ -102,9 +105,7 @@ macro_rules! interval_map_udf {
         impl $udf {
             pub fn new() -> Self {
                 Self {
-                    signature: datafusion::logical_expr::Signature::user_defined(
-                        datafusion::logical_expr::Volatility::Immutable,
-                    ),
+                    signature: $crate::datetime::interval::single_interval_signature(),
                 }
             }
         }
@@ -116,13 +117,6 @@ macro_rules! interval_map_udf {
 
             fn signature(&self) -> &datafusion::logical_expr::Signature {
                 &self.signature
-            }
-
-            fn coerce_types(
-                &self,
-                arg_types: &[datafusion::arrow::datatypes::DataType],
-            ) -> datafusion::common::Result<Vec<datafusion::arrow::datatypes::DataType>> {
-                $crate::datetime::interval::coerce_single_interval($name, arg_types)
             }
 
             fn return_type(
@@ -159,9 +153,7 @@ pub(crate) use interval_map_udf;
 pub(crate) mod test_util {
     use datafusion::arrow::array::ArrayRef;
     use datafusion::arrow::compute::cast;
-    use datafusion::arrow::datatypes::IntervalMonthDayNano;
-
-    use super::MONTH_DAY_NANO;
+    use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
 
     pub(crate) const NANOS_PER_MICRO: i64 = 1_000;
     pub(crate) const NANOS_PER_SEC: i64 = 1_000_000_000;
@@ -175,32 +167,42 @@ pub(crate) mod test_util {
         h * NANOS_PER_HOUR
     }
 
-    /// `input` cast the way DataFusion casts it after `coerce_single_interval`.
+    /// `input` cast the way DataFusion casts it to call one of these UDFs.
     pub(crate) fn coerced(input: &ArrayRef) -> ArrayRef {
-        cast(input, &MONTH_DAY_NANO).unwrap()
+        cast(input, &DataType::Interval(IntervalUnit::MonthDayNano)).unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::datatypes::{DataType, IntervalUnit};
+    use std::sync::Arc;
 
-    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit};
+    use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+
+    use crate::datetime::justify_days::create_justify_days_udf;
+
+    fn coerce(t: DataType) -> datafusion::common::Result<DataType> {
+        let field = Arc::new(Field::new("x", t, true));
+        let fields = fields_with_udf(&[field], &create_justify_days_udf())?;
+        Ok(fields[0].data_type().clone())
+    }
 
     #[test]
-    fn every_interval_unit_and_null_coerce_to_month_day_nano() {
+    fn intervals_strings_and_null_coerce_to_month_day_nano() {
         for t in [
             DataType::Interval(IntervalUnit::YearMonth),
             DataType::Interval(IntervalUnit::DayTime),
             DataType::Interval(IntervalUnit::MonthDayNano),
+            DataType::Utf8,
+            DataType::Utf8View,
             DataType::Null,
         ] {
             assert_eq!(
-                coerce_single_interval("f", &[t]).unwrap(),
-                vec![MONTH_DAY_NANO]
+                coerce(t).unwrap(),
+                DataType::Interval(IntervalUnit::MonthDayNano)
             );
         }
-        assert!(coerce_single_interval("f", &[DataType::Int32]).is_err());
-        assert!(coerce_single_interval("f", &[]).is_err());
+        assert!(coerce(DataType::Int32).is_err());
     }
 }

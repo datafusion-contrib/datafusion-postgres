@@ -210,6 +210,17 @@ SELECT justify_days(NULL)
 ----
 NULL
 
+# A string, such as an untyped literal, is read as an interval
+query ?
+SELECT justify_days('35 days')
+----
+1 mons 5 days
+
+query ?
+SELECT justify_days(arrow_cast('35 days', 'Utf8View'))
+----
+1 mons 5 days
+
 # Row-wise vectorized batch
 query ?
 SELECT justify_days(v) FROM (VALUES

@@ -20,13 +20,15 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, AsArray, ListBuilder, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
+use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion::functions::utils::make_scalar_function;
 use datafusion::logical_expr::{ColumnarValue, Signature, TypeSignature, Volatility};
 use regex::Regex;
 
-use super::simple_udf;
+use super::{scalar_i64, scalar_str, simple_udf, string_values};
+use crate::coercion::{int64_arg, string_arg};
 
 /// Build a `Regex` from a pattern string and optional Postgres flag letters.
 ///
@@ -54,22 +56,6 @@ fn build_regex(pattern: &str, flags: &str) -> Result<Regex> {
     Regex::new(&pat).map_err(|e| exec_datafusion_err!("regexp: invalid pattern '{pattern}': {e}"))
 }
 
-/// The optional `Int32` scalar argument `i`, if given and not NULL.
-fn scalar_i32(args: &[ColumnarValue], i: usize) -> Option<i32> {
-    match args.get(i) {
-        Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(v)))) => Some(*v),
-        _ => None,
-    }
-}
-
-/// The optional `Utf8` scalar argument `i`, if given and not NULL.
-fn scalar_str(args: &[ColumnarValue], i: usize) -> Option<&str> {
-    match args.get(i) {
-        Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(v)))) => Some(v),
-        _ => None,
-    }
-}
-
 /// Return the byte offset of the `skip`-th (0-based) char, or `None` if the
 /// string has fewer than `skip+1` characters. Always lands on a char boundary.
 fn char_offset(text: &str, skip: usize) -> Option<usize> {
@@ -85,75 +71,48 @@ simple_udf!(
     RegexpSubstrUDF,
     create_regexp_substr_udf,
     "regexp_substr",
-    signature = Signature::one_of(
-        vec![
-            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
-            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8, DataType::Int32]),
-            TypeSignature::Exact(vec![
-                DataType::Utf8,
-                DataType::Utf8,
-                DataType::Int32,
-                DataType::Int32,
-            ]),
-            TypeSignature::Exact(vec![
-                DataType::Utf8,
-                DataType::Utf8,
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Utf8,
-            ]),
-            TypeSignature::Exact(vec![
-                DataType::Utf8,
-                DataType::Utf8,
-                DataType::Int32,
-                DataType::Int32,
-                DataType::Utf8,
-                DataType::Int32,
-            ]),
-        ],
-        Volatility::Immutable,
-    ),
+    signature = {
+        let args = [
+            string_arg(),
+            string_arg(),
+            int64_arg(),
+            int64_arg(),
+            string_arg(),
+            int64_arg(),
+        ];
+        Signature::one_of(
+            (2..=args.len())
+                .map(|n| TypeSignature::Coercible(args[..n].to_vec()))
+                .collect(),
+            Volatility::Immutable,
+        )
+    },
     returns = DataType::Utf8,
     invoke = regexp_substr,
 );
 
 fn regexp_substr(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let start = scalar_i32(args, 2).unwrap_or(1);
-    let n = scalar_i32(args, 3).unwrap_or(1);
-    let flags = scalar_str(args, 4).unwrap_or("");
-    let subexpr = scalar_i32(args, 5);
-
-    match (&args[0], &args[1]) {
-        (ColumnarValue::Scalar(ScalarValue::Utf8(None)), _)
-        | (_, ColumnarValue::Scalar(ScalarValue::Utf8(None))) => {
-            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-        }
-        (
-            ColumnarValue::Array(text_arr),
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
-        ) => {
-            let re = build_regex(pattern, flags)?;
-            let typed = text_arr.as_string::<i32>();
-            let mut builder = StringBuilder::with_capacity(typed.len(), typed.len() * 20);
-            for text in typed {
-                builder.append_option(
+    let name = "regexp_substr";
+    let Some(pattern) = scalar_str(name, args, 1)? else {
+        return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
+    };
+    let start = scalar_i64(name, args, 2)?.unwrap_or(1);
+    let n = scalar_i64(name, args, 3)?.unwrap_or(1);
+    let flags = scalar_str(name, args, 4)?.unwrap_or("");
+    let subexpr = scalar_i64(name, args, 5)?;
+    let re = build_regex(pattern, flags)?;
+    make_scalar_function(
+        |arrays: &[ArrayRef]| {
+            let mut out = StringBuilder::with_capacity(arrays[0].len(), 0);
+            for text in string_values(&arrays[0])? {
+                out.append_option(
                     text.and_then(|t| regexp_substr_with_regex(t, &re, start, n, subexpr)),
                 );
             }
-            Ok(ColumnarValue::Array(Arc::new(builder.finish())))
-        }
-        (
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(text))),
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
-        ) => {
-            let re = build_regex(pattern, flags)?;
-            let result = regexp_substr_with_regex(text, &re, start, n, subexpr);
-            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(
-                result.map(str::to_owned),
-            )))
-        }
-        _ => internal_err!("regexp_substr: unsupported argument combination"),
-    }
+            Ok(Arc::new(out.finish()) as ArrayRef)
+        },
+        vec![],
+    )(&args[..1])
 }
 
 /// Find the Nth match (1-based) of `re` in `text` starting at the 1-based
@@ -161,20 +120,19 @@ fn regexp_substr(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 fn regexp_substr_with_regex<'a>(
     text: &'a str,
     re: &Regex,
-    start: i32,
-    n: i32,
-    subexpr: Option<i32>,
+    start: i64,
+    n: i64,
+    subexpr: Option<i64>,
 ) -> Option<&'a str> {
-    if start < 1 || n < 1 {
-        return None;
-    }
-    let off = char_offset(text, (start as usize) - 1)?; // None => start beyond char length
-    let mat = re.find_iter(&text[off..]).nth(n as usize - 1)?;
+    let start = usize::try_from(start.checked_sub(1)?).ok()?;
+    let n = usize::try_from(n.checked_sub(1)?).ok()?;
+    let off = char_offset(text, start)?; // None => start beyond char length
+    let mat = re.find_iter(&text[off..]).nth(n)?;
     match subexpr {
         None | Some(0) => Some(mat.as_str()),
         Some(sub) => re
             .captures(mat.as_str())?
-            .get(sub as usize)
+            .get(usize::try_from(sub).ok()?)
             .map(|m| m.as_str()),
     }
 }
@@ -189,10 +147,7 @@ simple_udf!(
     create_regexp_split_to_array_udf,
     "regexp_split_to_array",
     signature = Signature::one_of(
-        vec![
-            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
-            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8, DataType::Utf8]),
-        ],
+        vec![TypeSignature::String(2), TypeSignature::String(3)],
         Volatility::Immutable,
     ),
     returns = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
@@ -200,29 +155,24 @@ simple_udf!(
 );
 
 fn regexp_split_to_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    let flags = scalar_str(args, 2).unwrap_or("");
-
-    match (&args[0], &args[1]) {
-        (ColumnarValue::Scalar(ScalarValue::Utf8(None)), _)
-        | (_, ColumnarValue::Scalar(ScalarValue::Utf8(None))) => {
-            // A NULL of the declared List return type (not untyped Null).
-            Ok(ColumnarValue::Scalar(ScalarValue::new_null_list(
-                DataType::Utf8,
-                true,
-                1,
-            )))
-        }
-        (
-            ColumnarValue::Array(text_arr),
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
-        ) => {
-            let re = build_regex(pattern, flags)?;
-            let typed = text_arr.as_string::<i32>();
+    let name = "regexp_split_to_array";
+    let Some(pattern) = scalar_str(name, args, 1)? else {
+        // A NULL of the declared List return type (not untyped Null).
+        return Ok(ColumnarValue::Scalar(ScalarValue::new_null_list(
+            DataType::Utf8,
+            true,
+            1,
+        )));
+    };
+    let flags = scalar_str(name, args, 2)?.unwrap_or("");
+    let re = build_regex(pattern, flags)?;
+    make_scalar_function(
+        |arrays: &[ArrayRef]| {
             let mut list = ListBuilder::with_capacity(
-                StringBuilder::with_capacity(typed.len(), typed.value_data().len()),
-                typed.len(),
+                StringBuilder::with_capacity(arrays[0].len(), 0),
+                arrays[0].len(),
             );
-            for text in typed {
+            for text in string_values(&arrays[0])? {
                 let Some(text) = text else {
                     list.append_null();
                     continue;
@@ -232,27 +182,16 @@ fn regexp_split_to_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
                 }
                 list.append(true);
             }
-            Ok(ColumnarValue::Array(Arc::new(list.finish())))
-        }
-        (
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(text))),
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some(pattern))),
-        ) => {
-            let re = build_regex(pattern, flags)?;
-            let parts: Vec<ScalarValue> = re
-                .split(text)
-                .map(|s| ScalarValue::Utf8(Some(s.to_string())))
-                .collect();
-            let arr = ScalarValue::new_list(&parts, &DataType::Utf8, true);
-            Ok(ColumnarValue::Scalar(ScalarValue::List(arr)))
-        }
-        _ => internal_err!("regexp_split_to_array: unsupported argument combination"),
-    }
+            Ok(Arc::new(list.finish()) as ArrayRef)
+        },
+        vec![],
+    )(&args[..1])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::AsArray;
     use datafusion::prelude::SessionContext;
 
     async fn run_str(ctx: &SessionContext, sql: &str) -> Option<String> {

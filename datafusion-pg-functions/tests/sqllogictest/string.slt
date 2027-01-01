@@ -104,6 +104,11 @@ SELECT normalize(CAST(NULL AS TEXT))
 ----
 NULL
 
+query T
+SELECT normalize(arrow_cast(unistr('e\0301'), 'Utf8View'), arrow_cast('NFC', 'LargeUtf8')) = unistr('\00e9')
+----
+true
+
 # ============================================================================
 # casefold(text) -- Unicode case folding
 # ============================================================================
@@ -146,6 +151,11 @@ query T
 SELECT unicode_assigned(CAST(NULL AS TEXT))
 ----
 NULL
+
+query T
+SELECT quote_literal(arrow_cast('it''s', 'Utf8View'))
+----
+'it''s'
 
 # ============================================================================
 # unistr(text) -- decode Unicode escapes
@@ -258,6 +268,32 @@ query T
 SELECT regexp_substr(CAST(NULL AS TEXT), 'abc')
 ----
 NULL
+
+# Integer arguments of any width.
+query T
+SELECT regexp_substr('abcabc', 'b', 3)
+----
+b
+
+query T
+SELECT regexp_substr('ABCabc', 'b', CAST(1 AS SMALLINT), 2, 'i')
+----
+b
+
+# Every string type, without a cast to Utf8.
+query T
+SELECT regexp_substr(arrow_cast('ABCabc', 'LargeUtf8'), arrow_cast('b', 'Utf8View'), 1, 2, arrow_cast('i', 'Utf8View'))
+----
+b
+
+query ?
+SELECT regexp_split_to_array(arrow_cast('a,b', 'Utf8View'), arrow_cast(',', 'LargeUtf8'))
+----
+[a, b]
+
+# The pattern applies to the whole batch, so it must be a constant.
+query error argument 2 must be a constant
+SELECT regexp_substr(t, t) FROM (VALUES ('a')) AS v(t)
 
 # ============================================================================
 # pg_client_encoding() -- always returns 'UTF8'

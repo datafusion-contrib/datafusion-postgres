@@ -84,6 +84,8 @@
 
 use datafusion::execution::FunctionRegistry;
 
+mod coercion;
+
 // One module per PostgreSQL function category. Each module is gated by its
 // matching Cargo feature (see lib.rs docs / Cargo.toml `[features]`).
 #[cfg(feature = "array")]
