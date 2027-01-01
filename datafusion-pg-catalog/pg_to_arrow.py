@@ -8,9 +8,14 @@ import argparse
 import psycopg2
 import pyarrow as pa
 import pyarrow.feather as feather
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import (
+    RealDictCursor,
+    register_default_json,
+    register_default_jsonb,
+)
 from typing import Dict, Any, List, Optional
 import sys
+import uuid
 
 def map_postgresql_to_arrow_type(type_oid: int) -> pa.DataType:
     """Map PostgreSQL data types to Arrow data types.
@@ -61,11 +66,11 @@ def map_postgresql_to_arrow_type(type_oid: int) -> pa.DataType:
         17: pa.binary(),    # bytea
 
         # JSON types
-        114: pa.string(),   # json
-        3802: pa.string(),  # jsonb
+        114: pa.json_(),    # json
+        3802: pa.json_(),   # jsonb
 
         # UUID
-        2950: pa.string(),  # uuid (Arrow doesn't have native UUID type)
+        2950: pa.uuid(),    # uuid
 
         # Network types
         869: pa.string(),   # inet
@@ -101,6 +106,27 @@ def load_type_names(conn) -> dict:
 def is_oid_alias(type_name: str) -> bool:
     return type_name in OID_ALIAS_TYPES_BY_NAME
 
+
+def _to_uuid_bytes(value: Any) -> Optional[bytes]:
+    if value is None:
+        return None
+    if isinstance(value, uuid.UUID):
+        return value.bytes
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return uuid.UUID(value).bytes
+    raise ValueError(f"Cannot convert {type(value).__name__} to UUID")
+
+
+def _to_arrow_array(values: List[Any], arrow_type: pa.DataType) -> pa.Array:
+    if isinstance(arrow_type, pa.UuidType):
+        values = [_to_uuid_bytes(x) for x in values]
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        storage = pa.array(values, type=arrow_type.storage_type)
+        return pa.ExtensionArray.from_storage(arrow_type, storage)
+    return pa.array(values, type=arrow_type)
+
 def export_query_to_feather(
     connection_string: str,
     query: str,
@@ -112,6 +138,9 @@ def export_query_to_feather(
     try:
         # Connect to PostgreSQL
         conn = psycopg2.connect(connection_string)
+        # Keep json/jsonb as raw JSON strings instead of decoding to Python objects.
+        register_default_json(conn_or_curs=conn, loads=lambda x: x)
+        register_default_jsonb(conn_or_curs=conn, loads=lambda x: x)
         cursor = conn.cursor(cursor_factory=RealDictCursor)
 
         # type_oid -> typname, used to detect oid-alias columns for metadata.
@@ -162,8 +191,8 @@ def export_query_to_feather(
             arrays = []
             for col, arrow_type in zip(columns, arrow_types):
                 try:
-                    array = pa.array(all_data[col], type=arrow_type)
-                except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+                    array = _to_arrow_array(all_data[col], arrow_type)
+                except (pa.ArrowInvalid, pa.ArrowTypeError, ValueError) as e:
                     print(f"Warning: Could not convert column '{col}' to {arrow_type}: {e}")
                     print("Falling back to string type")
                     array = pa.array([str(x) if x is not None else None for x in all_data[col]], type=pa.string())
@@ -171,9 +200,9 @@ def export_query_to_feather(
 
             # Build schema with pg.oid_alias metadata on oid-alias columns.
             fields = []
-            for name, arrow_type, oid_kind in zip(column_names, arrow_types, column_oid_kinds):
-                metadata = {b'pg.oid_alias': oid_kind.encode()} if oid_kind else {}
-                fields.append(pa.field(name, arrow_type, metadata=metadata))
+            for name, array, oid_kind in zip(column_names, arrays, column_oid_kinds):
+                metadata = {b'pg.oid_alias': oid_kind.encode()} if oid_kind else None
+                fields.append(pa.field(name, array.type, metadata=metadata))
             table = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
             feather.write_feather(table, output_file)
 

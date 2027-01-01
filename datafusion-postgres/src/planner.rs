@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use arrow_pg::datatypes::extension_pg_type;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::error::Result;
@@ -71,14 +72,16 @@ pub fn get_inferred_parameter_types(
 /// must use to bind it.
 ///
 /// DataFusion records the compared/assigned column's field -- including its
-/// metadata -- on the placeholder. Two cases need an override over the physical
-/// Arrow type mapping:
+/// metadata -- on the placeholder. These cases need an override over the
+/// physical Arrow type mapping:
 ///
 /// * `pg.oid_alias` columns (`pg_type.oid = $1`): report `OID`, not the `INT4`
 ///   the Int32 storage would imply, so drivers can bind their `u32` OID;
 /// * `pg.vector` columns (`INSERT ... VALUES ($1, $2)` into a `vector(n)` or
 ///   `halfvec(n)` column): report the pgvector type instead of the physical
-///   list type, so drivers can binary-encode the vector.
+///   list type, so drivers can binary-encode the vector;
+/// * `arrow.json` / `arrow.uuid` extension fields, on the placeholder or as the
+///   target of a cast of it (`$1::jsonb`): report `json` / `uuid`.
 ///
 /// See the `pg.oid_alias` / `pg.vector` cross-crate contracts in arrow-pg.
 pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
@@ -104,6 +107,15 @@ pub fn parameter_override_types(plan: &LogicalPlan) -> HashMap<String, Type> {
                     if let Some(kind) = arrow_pg::datatypes::PgVectorKind::from_field(field) {
                         overrides.insert(id.to_string(), kind.pg_type());
                     }
+                    if let Some(ty) = extension_pg_type(field) {
+                        overrides.insert(id.to_string(), ty);
+                    }
+                }
+                if let Expr::Cast(cast) = e
+                    && let Expr::Placeholder(ph) = cast.expr.as_ref()
+                    && let Some(ty) = extension_pg_type(&cast.field)
+                {
+                    overrides.insert(ph.id.to_string(), ty);
                 }
                 Ok(TreeNodeRecursion::Continue)
             });
@@ -144,4 +156,46 @@ pub fn ordered_parameter_entries(
         .into_iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::extension::{Json, Uuid};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::common::DFSchema;
+    use datafusion::logical_expr::expr::{Cast, Placeholder};
+    use datafusion::logical_expr::{EmptyRelation, Projection};
+
+    use super::*;
+
+    /// The override reported for `$1` in a projection of `expr`.
+    fn override_for(expr: Expr) -> Option<Type> {
+        let empty = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::empty()),
+        });
+        let plan =
+            LogicalPlan::Projection(Projection::try_new(vec![expr], Arc::new(empty)).unwrap());
+        parameter_override_types(&plan).remove("$1")
+    }
+
+    #[test]
+    fn parameter_override_types_emits_extension_types() {
+        let json = Field::new("c", DataType::Utf8, true).with_extension_type(Json::default());
+        let uuid = Field::new("c", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid);
+        for (field, pg_type) in [(json, Type::JSON), (uuid, Type::UUID)] {
+            let field = Arc::new(field);
+            let typed = Placeholder::new_with_field("$1".into(), Some(Arc::clone(&field)));
+            assert_eq!(
+                override_for(Expr::Placeholder(typed)),
+                Some(pg_type.clone())
+            );
+
+            let untyped = Placeholder::new_with_field("$1".into(), None);
+            let cast = Cast::new_from_field(Box::new(Expr::Placeholder(untyped)), field);
+            assert_eq!(override_for(Expr::Cast(cast)), Some(pg_type));
+        }
+    }
 }

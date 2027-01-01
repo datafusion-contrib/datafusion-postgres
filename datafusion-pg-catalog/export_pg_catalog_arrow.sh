@@ -153,11 +153,13 @@ fi
 echo "Creating export script..."
 cat << 'EOF' > export_to_arrow.py
 import psycopg2
+from psycopg2.extras import register_default_json, register_default_jsonb
 import pyarrow as pa
 import pyarrow.feather as feather
 import pandas as pd
 import os
 import sys
+import uuid
 from datetime import datetime, date, time
 from decimal import Decimal
 import json
@@ -219,9 +221,9 @@ def pg_type_to_arrow_type(pg_type, is_nullable=True):
         'time without time zone': pa.time64('us'),
         'interval': pa.string(),  # Store as string for now
         'bytea': pa.binary(),
-        'json': pa.string(),
-        'jsonb': pa.string(),
-        'uuid': pa.string(),
+        'json': pa.json_(),
+        'jsonb': pa.json_(),
+        'uuid': pa.uuid(),
         'inet': pa.string(),
         'cidr': pa.string(),
         'macaddr': pa.string(),
@@ -271,6 +273,17 @@ def select_expr(col_name, data_type):
     """
     _ = data_type  # all columns are selected verbatim now
     return '"' + col_name.replace('"', '""') + '"'
+
+def _to_uuid_bytes(value):
+    if value is None:
+        return None
+    if isinstance(value, uuid.UUID):
+        return value.bytes
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return uuid.UUID(value).bytes
+    raise ValueError(f"Cannot convert {type(value).__name__} to UUID")
 
 def convert_value(value, arrow_type):
     """Convert PostgreSQL value to Arrow-compatible value"""
@@ -408,7 +421,7 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
             field = pa.field(
                 col_name, arrow_type,
                 nullable=(is_nullable == 'YES'),
-                metadata=metadata,
+                metadata=metadata or None,
             )
             arrow_fields.append(field)
 
@@ -433,29 +446,50 @@ def export_table_to_arrow(conn, schema_name, table_name, output_dir):
                 break
 
             # Convert rows to columnar format
-            columns_data = {}
+            batch_arrays = []
             for i, field in enumerate(arrow_fields):
-                col_values = []
-                for row in rows:
-                    value = convert_value(row[i], field.type)
-                    col_values.append(value)
-
                 # Create Arrow array
                 try:
-                    if isinstance(field.type, pa.lib.Decimal128Type):
-                        # Special handling for decimal types
-                        arr = pa.array(col_values, type=field.type)
+                    if isinstance(field.type, pa.UuidType):
+                        col_values = [_to_uuid_bytes(row[i]) for row in rows]
+                    else:
+                        col_values = [convert_value(row[i], field.type) for row in rows]
+                    if isinstance(field.type, pa.BaseExtensionType):
+                        storage = pa.array(col_values, type=field.type.storage_type)
+                        arr = pa.ExtensionArray.from_storage(field.type, storage)
                     else:
                         arr = pa.array(col_values, type=field.type)
-                    columns_data[field.name] = arr
                 except Exception as e:
                     print(f"Warning: Error converting column {field.name}: {e}")
-                    # Fallback to string
-                    str_values = [str(v) if v is not None else None for v in col_values]
-                    columns_data[field.name] = pa.array(str_values, type=pa.string())
+                    # Fallback to string and keep arrow_schema / prior batches in sync
+                    str_values = [str(v) if (v := row[i]) is not None else None for row in rows]
+                    arr = pa.array(str_values, type=pa.string())
+                    if field.type != pa.string():
+                        arrow_fields[i] = pa.field(
+                            field.name, pa.string(),
+                            nullable=field.nullable,
+                            metadata=field.metadata,
+                        )
+                        arrow_schema = pa.schema(arrow_fields)
+                        all_batches = [
+                            pa.RecordBatch.from_arrays(
+                                [
+                                    pa.array(
+                                        [str(v) if v is not None else None for v in b.column(j).to_pylist()],
+                                        type=pa.string(),
+                                    )
+                                    if j == i
+                                    else b.column(j)
+                                    for j in range(b.num_columns)
+                                ],
+                                schema=arrow_schema,
+                            )
+                            for b in all_batches
+                        ]
+                batch_arrays.append(arr)
 
             # Create record batch
-            batch = pa.RecordBatch.from_pydict(columns_data, schema=arrow_schema)
+            batch = pa.RecordBatch.from_arrays(batch_arrays, schema=arrow_schema)
             all_batches.append(batch)
 
         if not all_batches:
@@ -499,6 +533,9 @@ def main():
     try:
         # Connect to database
         conn = psycopg2.connect(**conn_params)
+        # Keep json/jsonb as raw JSON strings instead of decoding to Python objects.
+        register_default_json(conn_or_curs=conn, loads=lambda x: x)
+        register_default_jsonb(conn_or_curs=conn, loads=lambda x: x)
         cur = conn.cursor()
 
         # Get all tables in pg_catalog schema

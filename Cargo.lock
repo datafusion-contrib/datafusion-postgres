@@ -1597,6 +1597,7 @@ name = "datafusion-pg-catalog"
 version = "0.20.0"
 dependencies = [
  "arrow-pg",
+ "arrow-schema",
  "async-trait",
  "criterion",
  "datafusion",
@@ -1746,6 +1747,7 @@ name = "datafusion-postgres"
 version = "0.20.0"
 dependencies = [
  "arrow-pg",
+ "arrow-schema",
  "async-trait",
  "bytes",
  "chrono",

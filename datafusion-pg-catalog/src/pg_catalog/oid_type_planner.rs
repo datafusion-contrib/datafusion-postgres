@@ -37,6 +37,7 @@
 
 use std::sync::Arc;
 
+use arrow_schema::extension::{Json, Uuid};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::Result;
 use datafusion::logical_expr::planner::TypePlanner;
@@ -96,7 +97,7 @@ impl PgOidTypePlanner {
         }
     }
 
-    /// Map a `pg_catalog.<name>` custom type to the Arrow [`DataType`] of its
+    /// Map a `pg_catalog.<name>` custom type to the Arrow [`Field`] of its
     /// unqualified builtin.
     ///
     /// Returns `None` unless the type is exactly a two-part
@@ -105,7 +106,7 @@ impl PgOidTypePlanner {
     /// on, or for another planner/rule to handle). The oid-alias arm in
     /// [`TypePlanner::plan_type_field`] runs first, so oid-alias names
     /// (`pg_catalog.regclass`, ...) never reach here.
-    fn pg_catalog_builtin(sql_type: &SQLDataType) -> Option<DataType> {
+    fn pg_catalog_builtin(sql_type: &SQLDataType) -> Option<Field> {
         let SQLDataType::Custom(name, args) = sql_type else {
             return None;
         };
@@ -123,7 +124,7 @@ impl PgOidTypePlanner {
         if !schema.eq_ignore_ascii_case("pg_catalog") {
             return None;
         }
-        builtin_arrow_type(type_name)
+        builtin_field(type_name)
     }
 
     /// Map a pgvector SQL type (`vector` / `vector(n)`, `halfvec` /
@@ -159,6 +160,26 @@ impl PgOidTypePlanner {
         };
         Some(Arc::new(kind.arrow_field(dim)))
     }
+}
+
+/// A `json` / `jsonb` value: a string tagged with the `arrow.json` extension.
+fn json_field() -> Field {
+    Field::new("", DataType::Utf8, true).with_extension_type(Json::default())
+}
+
+/// A `uuid` value: 16 bytes tagged with the `arrow.uuid` extension.
+fn uuid_field() -> Field {
+    Field::new("", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid)
+}
+
+/// Arrow [`Field`] for a Postgres pg_catalog builtin type name, or `None` if it
+/// is not one we map.
+fn builtin_field(name: &str) -> Option<Field> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "json" | "jsonb" => json_field(),
+        "uuid" => uuid_field(),
+        other => Field::new("", builtin_arrow_type(other)?, true),
+    })
 }
 
 /// Arrow [`DataType`] for a Postgres pg_catalog builtin type name, or `None`
@@ -206,12 +227,19 @@ impl TypePlanner for PgOidTypePlanner {
         if let Some(kind) = Self::kind_for(sql_type) {
             return Ok(Some(Self::oid_field(&kind)));
         }
-        // 2. pg_catalog-qualified builtins (pg_catalog.text, pg_catalog.int2,
+        // 2. `json` / `jsonb` / `uuid`, which DataFusion plans without (or
+        //    rejects) their semantic type, -> their extension-tagged field.
+        match sql_type {
+            SQLDataType::JSON | SQLDataType::JSONB => return Ok(Some(Arc::new(json_field()))),
+            SQLDataType::Uuid => return Ok(Some(Arc::new(uuid_field()))),
+            _ => {}
+        }
+        // 3. pg_catalog-qualified builtins (pg_catalog.text, pg_catalog.int2,
         //    ...). sqlparser represents these as `Custom`, which DataFusion
-        //    otherwise rejects; map them to their builtin Arrow type. As above,
+        //    otherwise rejects; map them to their builtin Arrow field. As above,
         //    `pg_catalog.int2[]` works via element-type recursion.
-        if let Some(dt) = Self::pg_catalog_builtin(sql_type) {
-            return Ok(Some(Arc::new(Field::new("", dt, true))));
+        if let Some(field) = Self::pg_catalog_builtin(sql_type) {
+            return Ok(Some(Arc::new(field)));
         }
         Ok(None)
     }
@@ -219,6 +247,8 @@ impl TypePlanner for PgOidTypePlanner {
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::extension::ExtensionType;
+
     use super::*;
     use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
     use datafusion::sql::sqlparser::parser::Parser;
@@ -266,6 +296,34 @@ mod tests {
             // tripping the physical optimizers' schema-invariant check (see
             // the `oid_field` doc above).
             assert!(field.metadata().is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn plans_json_and_jsonb_types() {
+        let planner = PgOidTypePlanner;
+        for sql in ["json", "jsonb", "pg_catalog.json", "pg_catalog.jsonb"] {
+            let dt = cast_target_type(&format!("SELECT 'x'::{sql} AS c"));
+            let field = planner
+                .plan_type_field(&dt)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{sql} should be handled by the planner"));
+            assert_eq!(field.data_type(), &DataType::Utf8, "{sql}");
+            assert_eq!(field.extension_type_name(), Some(Json::NAME), "{sql}");
+        }
+    }
+
+    #[test]
+    fn plans_uuid_types() {
+        let planner = PgOidTypePlanner;
+        for sql in ["uuid", "pg_catalog.uuid"] {
+            let dt = cast_target_type(&format!("SELECT 'x'::{sql} AS c"));
+            let field = planner
+                .plan_type_field(&dt)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{sql} should be handled by the planner"));
+            assert_eq!(field.data_type(), &DataType::FixedSizeBinary(16), "{sql}");
+            assert_eq!(field.extension_type_name(), Some(Uuid::NAME), "{sql}");
         }
     }
 

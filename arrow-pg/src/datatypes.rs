@@ -270,6 +270,16 @@ pub fn is_pg_char_field(field: &Field) -> bool {
     field.metadata().get(PG_CHAR_KEY).is_some()
 }
 
+/// The Postgres type named by a field's canonical Arrow extension type
+/// (`arrow.json` -> `json`, `arrow.uuid` -> `uuid`), if any.
+pub fn extension_pg_type(field: &Field) -> Option<Type> {
+    match field.extension_type_name()? {
+        Json::NAME => Some(Type::JSON),
+        Uuid::NAME => Some(Type::UUID),
+        _ => None,
+    }
+}
+
 /// The Postgres array type of a list with the given element field.
 fn list_pg_type(element: &Arc<Field>) -> PgWireResult<Type> {
     if let Some(array_type) = array_pg_type(&field_into_pg_type(element)?) {
@@ -307,6 +317,7 @@ fn array_pg_type(element: &Type) -> Option<Type> {
         Type::INTERVAL => Type::INTERVAL_ARRAY,
         Type::BYTEA => Type::BYTEA_ARRAY,
         Type::JSON => Type::JSON_ARRAY,
+        Type::JSONB => Type::JSONB_ARRAY,
         Type::UUID => Type::UUID_ARRAY,
         _ if matches!(element.kind(), Kind::Composite(_)) => Type::new(
             Type::RECORD_ARRAY.name().into(),
@@ -343,6 +354,10 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
         return Ok(kind.pg_type());
     }
 
+    if let Some(extension_type) = extension_pg_type(field) {
+        return Ok(extension_type);
+    }
+
     let arrow_type = field.data_type();
 
     match field.extension_type_name() {
@@ -365,9 +380,6 @@ pub fn field_into_pg_type(field: &Arc<Field>) -> PgWireResult<Type> {
             | geoarrow_schema::WktType::NAME
             | geoarrow_schema::WkbType::NAME,
         ) => Ok(Type::TEXT),
-        Some(Json::NAME) => Ok(Type::JSON),
-        Some(Uuid::NAME) => Ok(Type::UUID),
-
         _ => into_pg_type(arrow_type),
     }
 }
