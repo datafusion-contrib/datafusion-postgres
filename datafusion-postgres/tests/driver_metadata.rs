@@ -301,3 +301,61 @@ async fn datetime_templates_follow_postgres_syntax() {
         .to_string();
     assert!(err.contains("BOGUS"), "{err}");
 }
+
+#[tokio::test]
+async fn array_subquery_builds_an_array_from_the_subquery_rows() {
+    let service = setup_handlers();
+    let mut client = MockClient::new();
+    // Expected values recorded from PostgreSQL 18.4. pgAdmin's object tree
+    // and DataGrip gather a table's columns and indexes this way (#178, #165).
+    let mut responses = SimpleQueryHandler::do_query(
+        &service,
+        &mut client,
+        "CREATE TABLE t (oid INT, name TEXT); \
+         INSERT INTO t VALUES (25, 'b'), (23, 'a'), (23, 'a'), (NULL, NULL); \
+         SELECT ARRAY(SELECT oid FROM t WHERE oid IS NOT NULL ORDER BY oid) AS a, \
+                ARRAY(SELECT DISTINCT oid FROM t WHERE oid IS NOT NULL ORDER BY oid DESC) AS b, \
+                ARRAY(SELECT oid FROM t ORDER BY oid LIMIT 2) AS c, \
+                ARRAY(SELECT oid FROM t WHERE oid IS NULL ORDER BY oid LIMIT 1) AS d, \
+                ARRAY(SELECT oid FROM t WHERE oid > 100) AS e; \
+         SELECT ARRAY(SELECT oid FROM pg_type WHERE oid IN (23, 25) ORDER BY oid) AS a, \
+                ARRAY(SELECT typname FROM pg_type WHERE oid IN (23, 25) ORDER BY oid) AS b, \
+                ARRAY[1, 2], ARRAY(1), ARRAY(oid) FROM t WHERE oid = 23",
+    )
+    .await
+    .unwrap();
+    // The catalog query is the batch's last SELECT; it runs once per matching
+    // row of `t` (two rows have oid 23), as a bare `ARRAY(...)` in a FROM-less
+    // projection would in PostgreSQL.
+    assert_eq!(
+        row_texts(responses.pop().unwrap()).await,
+        vec![
+            vec![
+                Some("{23,25}".into()),
+                Some("{int4,text}".into()),
+                Some("{1,2}".into()),
+                Some("{1}".into()),
+                Some("{23}".into()),
+            ],
+            vec![
+                Some("{23,25}".into()),
+                Some("{int4,text}".into()),
+                Some("{1,2}".into()),
+                Some("{1}".into()),
+                Some("{23}".into()),
+            ],
+        ]
+    );
+    assert_eq!(
+        row_texts(responses.pop().unwrap()).await,
+        vec![vec![
+            Some("{23,23,25}".into()),
+            Some("{25,23}".into()),
+            Some("{23,25}".into()),
+            // A single NULL row is one NULL element, not an empty array.
+            Some("{NULL}".into()),
+            // No rows is an empty array, not NULL.
+            Some("{}".into()),
+        ]]
+    );
+}

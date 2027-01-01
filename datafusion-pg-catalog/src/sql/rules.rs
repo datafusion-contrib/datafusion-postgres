@@ -15,6 +15,8 @@ use datafusion::sql::sqlparser::ast::CastKind;
 use datafusion::sql::sqlparser::ast::DataType;
 use datafusion::sql::sqlparser::ast::Expr;
 use datafusion::sql::sqlparser::ast::Function;
+use datafusion::sql::sqlparser::ast::FunctionArg;
+use datafusion::sql::sqlparser::ast::FunctionArgExpr;
 use datafusion::sql::sqlparser::ast::FunctionArgumentClause;
 use datafusion::sql::sqlparser::ast::FunctionArgumentList;
 use datafusion::sql::sqlparser::ast::FunctionArguments;
@@ -995,6 +997,43 @@ impl SqlStatementRewriteRule for RemoveSubqueryFromProjection {
         let _ = s.visit(&mut visitor);
 
         s
+    }
+}
+
+/// A function applied to a subquery, `fn(SELECT ...)`, which sqlparser keeps as
+/// a dedicated `FunctionArguments::Subquery`. DataFusion's planner only reads
+/// `FunctionArguments::List` and otherwise plans the call with no arguments,
+/// silently dropping the subquery: `ARRAY(SELECT oid FROM pg_type)` became
+/// `array()`. Rewrite it as the equivalent `fn((SELECT ...))`, a one-item
+/// argument list holding a scalar subquery, which DataFusion plans normally.
+/// This is how PostgreSQL's `ARRAY(subquery)` and `XMLAGG(subquery)` are
+/// written, and it is the form pgAdmin's object tree depends on (#178).
+#[derive(Debug)]
+pub struct SubqueryFunctionArgument;
+
+impl SqlStatementRewriteRule for SubqueryFunctionArgument {
+    fn rewrite(&self, mut s: Statement) -> Statement {
+        let _ = s.visit(&mut SubqueryFunctionArgument);
+        s
+    }
+}
+
+impl VisitorMut for SubqueryFunctionArgument {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(f) = expr
+            && let FunctionArguments::Subquery(query) = &f.args
+        {
+            f.args = FunctionArguments::List(FunctionArgumentList {
+                args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Subquery(
+                    query.clone(),
+                )))],
+                duplicate_treatment: None,
+                clauses: vec![],
+            });
+        }
+        ControlFlow::Continue(())
     }
 }
 

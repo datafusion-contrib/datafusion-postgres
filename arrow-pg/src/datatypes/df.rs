@@ -83,6 +83,11 @@ fn oid_array_expr(expr: &Expr, input: &LogicalPlan) -> bool {
             matches!(f.params.args.as_slice(), [Expr::Column(c)]
                 if input.schema().field_from_column(c).is_ok_and(|field| field.metadata().contains_key(super::PG_OID_ALIAS_KEY)))
         }
+        // `ARRAY(subquery)` plans as `coalesce(array_agg(col), [])` so that no
+        // rows give `{}`; the first argument carries the aggregate.
+        Expr::ScalarFunction(f) if f.name() == "coalesce" => {
+            matches!(f.args.as_slice(), [arg, _] if oid_array_expr(arg, input))
+        }
         _ => false,
     }
 }

@@ -311,8 +311,7 @@ impl SimpleQueryHandler for DfSessionService {
                 }
             }
 
-            let query = statement.to_string();
-            let df = client::execute_statement(client, &session_context, &query).await?;
+            let df = client::execute_parsed(client, &session_context, statement.clone()).await?;
             client.set_cancel_on_disconnect(is_side_effect_free(df.logical_plan()));
 
             if matches!(statement, sqlparser::ast::Statement::Insert(_)) {

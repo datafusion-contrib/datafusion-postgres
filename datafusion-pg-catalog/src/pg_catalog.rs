@@ -31,6 +31,7 @@ mod like_escape;
 mod type_lookup;
 
 pub mod array_bounds_udf;
+pub mod array_subquery;
 pub mod boolean_literal;
 pub mod catalog_info;
 pub mod context;
@@ -1159,6 +1160,7 @@ where
         {
             let columns = Arc::new(columns::ColumnsPlanner::new(catalog_list));
             state.register_expr_planner(Arc::new(boolean_literal::BooleanLiteralPlanner))?;
+            array_subquery::register(&mut state);
             state.register_expr_planner(Arc::new(type_lookup::RegprocPlanner::new(
                 &static_tables.pg_proc,
             )))?;

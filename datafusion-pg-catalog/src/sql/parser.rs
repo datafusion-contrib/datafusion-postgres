@@ -21,6 +21,7 @@ use super::rules::SerialToInteger;
 use super::rules::SqlStatementRewriteRule;
 use super::rules::StripCallableQualifier;
 use super::rules::StripCollate;
+use super::rules::SubqueryFunctionArgument;
 
 /// Last-resort replacements for whole client queries that DataFusion cannot
 /// execute and cannot be fixed by a SQL rewrite rule.
@@ -90,10 +91,12 @@ const BLACKLIST_SQL_MAPPING: &[(&str, &str)] = &[
 
     // psql \d <table> -- row policies (polrelid bound via the $1 wildcard)
     //
-    // Blocked by: the `array(SELECT ...)` array constructor (here over a
-    //   join on `any(pol.polroles)`). DataFusion lacks the array-from-subquery
-    //   constructor syntax.
-    // Remove when: DF supports the `array(SELECT ...)` constructor.
+    // `array(SELECT ...)` is now planned natively, so the constructor is no
+    // longer the blocker. What still fails is `oid = any(pol.polroles)`:
+    // `pg_policy.polroles` is an `oid[]` exported as a text array, so
+    // `array_has` sees (Utf8, Int32) and rejects the comparison.
+    // Remove when: `pg_policy.polroles` is typed as `oid[]`, as `pg_index.indkey`
+    //   and `pg_constraint.conkey` already are.
     (
 "SELECT pol.polname, pol.polpermissive,
           CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,
@@ -197,6 +200,7 @@ impl PostgresCompatibilityParser {
             Arc::new(PrependUnqualifiedPgTableName),
             Arc::new(StripCallableQualifier),
             Arc::new(SerialToInteger),
+            Arc::new(SubqueryFunctionArgument),
             Arc::new(FixArrayLiteral),
             Arc::new(CurrentSchemaToFunctionCall),
             Arc::new(StripCollate),

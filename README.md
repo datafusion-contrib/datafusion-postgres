@@ -48,6 +48,10 @@ of unqualified tables. Relation sizes are reported as zero. Three metadata
 queries still return empty results for compatibility: psql's row policies and
 publications, and pgcli's foreign-key column lookup.
 
+PostgreSQL's `ARRAY(SELECT ...)` constructor is planned natively, with the
+subquery's `ORDER BY`, `LIMIT` and `DISTINCT` applied to the elements, so
+queries that gather a table's columns or indexes into one array run unchanged.
+
 ## Quick Start
 
 ### The Library `datafusion-postgres`
