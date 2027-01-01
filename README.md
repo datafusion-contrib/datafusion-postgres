@@ -92,9 +92,15 @@ the sessions share.) Set up whatever must be visible to every connection
 (tables, functions, `pg_catalog`, ...) on the `SessionContext` *before* calling
 `serve`.
 
-`RESET ALL` restores the connection's initial settings without dropping SQL
-prepared statements or changing shared runtime limits. Prepared queries and
-shared views use the executing connection's time zone. If a time zone change
+`RESET ALL` restores the connection's initial settings without dropping
+prepared statements or changing shared runtime limits. `DEALLOCATE ALL`
+clears prepared statements without resetting settings. Outside a transaction,
+`DISCARD ALL` does both and closes open portals. Transaction commands,
+including savepoints, track protocol state only; **rolling back does not undo
+writes**.
+
+Prepared queries and shared views use the executing connection's time zone.
+If a time zone change
 would change a prepared result's wire type (`timestamp` versus `timestamptz`),
 the extended protocol returns `0A000`; prepare the query again to get the new
 result type.

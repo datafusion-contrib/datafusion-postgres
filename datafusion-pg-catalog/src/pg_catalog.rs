@@ -1042,6 +1042,14 @@ where
     session_context.register_udf(create_pg_get_statisticsobjdef_columns_udf());
     session_context.register_udf(create_pg_encoding_to_char_udf());
     session_context.register_udf(create_pg_backend_pid_udf());
+    // There are no advisory locks to release. Pools include this in their
+    // reset sequence; unlike acquiring a lock, releasing all is a no-op.
+    session_context.register_udf(constant_udf(
+        "pg_advisory_unlock_all",
+        vec![],
+        ScalarValue::Utf8(None),
+        Volatility::Volatile,
+    ));
     session_context.register_udf(create_pg_relation_size_udf());
     session_context.register_udf(create_pg_total_relation_size_udf());
     session_context.register_udf(create_pg_stat_get_numscans());

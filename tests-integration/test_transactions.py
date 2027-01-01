@@ -29,6 +29,9 @@ def main():
         
         print("\n📝 Test 5: Edge Cases")
         test_transaction_edge_cases(conn)
+
+        print("\n📝 Test 6: Savepoint Recovery")
+        test_savepoint_recovery(conn)
         
         conn.close()
         print("\n✅ All transaction tests passed!")
@@ -129,6 +132,32 @@ def test_failed_transaction_handling(conn):
         result = cur.fetchone()[0]
         assert result == 42
         print("  ✓ Query execution restored after rollback")
+
+
+def test_savepoint_recovery(conn):
+    """Both simple and extended queries must leave the outer transaction active."""
+    status = psycopg.pq.TransactionStatus
+    for prepare in (False, True):
+        conn.execute('BEGIN; SAVEPOINT first_one; SAVEPOINT second_one', prepare=False)
+        try:
+            conn.execute('DISCARD ALL', prepare=prepare)
+        except psycopg.errors.ActiveSqlTransaction:
+            assert conn.info.transaction_status == status.INERROR
+        else:
+            raise AssertionError('DISCARD ALL must fail inside a transaction')
+        conn.execute('ROLLBACK TO first_one', prepare=prepare)
+        assert conn.info.transaction_status == status.INTRANS
+        assert conn.execute('SELECT 42').fetchone() == (42,)
+        try:
+            conn.execute('RELEASE second_one', prepare=prepare)
+        except psycopg.errors.InvalidSavepointSpecification:
+            assert conn.info.transaction_status == status.INERROR
+        else:
+            raise AssertionError('ROLLBACK TO must drop later savepoints')
+        conn.execute('ROLLBACK TO first_one', prepare=prepare)
+        conn.execute('RELEASE first_one', prepare=prepare)
+        conn.execute('COMMIT')
+        assert conn.info.transaction_status == status.IDLE
 
 
 def test_transaction_state_persistence(conn):
