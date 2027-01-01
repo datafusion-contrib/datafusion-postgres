@@ -76,16 +76,16 @@ implementation strategy in DataFusion.
 | [Sequence Manipulation](#functions-sequence) | 4 | 0 | 0 | 0 | 0 | 0 | 0+0 | 4 |
 | [Array](#functions-array) | 23 | 16 | 2 | 0 | 5 | 0 | 0+0 | 0 |
 | [Range/Multirange](#functions-range) | 10 | 2 | 0 | 0 | 0 | 0 | 0+0 | 8 |
-| [Set Returning](#functions-srf) | 3 | 1 | 0 | 0 | 2 | 0 | 0+0 | 0 |
+| [Set Returning](#functions-srf) | 3 | 1 | 1 | 0 | 1 | 0 | 0+0 | 0 |
 | [Aggregate](#functions-aggregate) | 64 | 35 | 0 | 2 | 0 | 6 | 0+0 | 21 |
 | [Window](#functions-window) | 11 | 11 | 0 | 0 | 0 | 0 | 0+0 | 0 |
 | [Merge Support](#functions-merge-support) | 1 | 0 | 0 | 0 | 0 | 0 | 0+0 | 1 |
 | [Statistics Information](#functions-statistics) | 1 | 0 | 0 | 0 | 0 | 0 | 0+0 | 1 |
-| [System Information](#functions-info) | 143 | 1 | 16 | 1 | 8 | 54 | 0+0 | 63 |
+| [System Information](#functions-info) | 143 | 1 | 18 | 1 | 8 | 52 | 0+0 | 63 |
 | [System Administration](#functions-admin) | 105 | 0 | 2 | 0 | 5 | 0 | 0+0 | 98 |
 | [Trigger](#functions-trigger) | 3 | 0 | 0 | 0 | 0 | 0 | 0+0 | 3 |
 | [Event Trigger](#functions-event-triggers) | 5 | 0 | 0 | 0 | 0 | 0 | 0+0 | 5 |
-| **TOTAL** | **768** | **198** | **58** | **4** | **67** | **65** | **21** | **371** |
+| **TOTAL** | **768** | **198** | **61** | **4** | **66** | **63** | **21** | **371** |
 
 ---
 
@@ -696,7 +696,7 @@ implementation strategy in DataFusion.
 | Function | Kind | Status | Pri | #overloads | Description | Notes |
 |---|:---:|:---:|:---:|---:|---|---|
 | `generate_series` | fn | ✅ | — | 9 | non-persistent series generator | Native DataFusion |
-| `generate_subscripts` | fn | 🚧 | P2 | 2 | array subscripts generator | Array subscript generator. |
+| `generate_subscripts` | fn | 🔧 | — | 2 | array subscripts generator | Two-argument form in SELECT projections. One-based Arrow arrays only. |
 | `unnest` | fn | 🚧 | P2 | 3 | expand multirange to set of ranges |  |
 
 ## Aggregate Functions
@@ -872,7 +872,7 @@ implementation strategy in DataFusion.
 | `pg_get_function_identity_arguments` | fn | 🚧 | P3 | 1 | identity argument list of a function |  |
 | `pg_get_function_result` | fn | 🚧 | P3 | 1 | result type of a function |  |
 | `pg_get_functiondef` | fn | 🚧 | P3 | 1 | definition of a function |  |
-| `pg_get_indexdef` | fn | 🚧 | P3 | 2 | index description (full create statement or single expression) with pretty-print option |  |
+| `pg_get_indexdef` | fn | 🚧 | P3 | 2 | index description (full create statement or single expression) with pretty-print option | Three-argument form returns NULL; no user index definitions. |
 | `pg_get_keywords` | fn | 🚧 | P2 | 1 | list of SQL keywords | Static lookup table. |
 | `pg_get_loaded_modules` | fn | ❌ | P4 | 1 | get info about loaded modules |  |
 | `pg_get_multixact_members` | fn | ❌ | P4 | 1 | view members of a multixactid |  |
@@ -921,7 +921,7 @@ implementation strategy in DataFusion.
 | `pg_ts_dict_is_visible` | fn | 🚧 | P3 | 1 | is text search dictionary visible in search path? |  |
 | `pg_ts_parser_is_visible` | fn | 🚧 | P3 | 1 | is text search parser visible in search path? |  |
 | `pg_ts_template_is_visible` | fn | 🚧 | P3 | 1 | is text search template visible in search path? |  |
-| `pg_type_is_visible` | fn | 🚧 | P3 | 1 | is type visible in search path? |  |
+| `pg_type_is_visible` | fn | 🔧 | — | 1 | is type visible in search path? | Built-in catalog types are visible; unknown OIDs return NULL. |
 | `pg_typeof` | fn | 🚧 | P2 | 1 | type of the argument | High-value; introspects expression type. |
 | `pg_visible_in_snapshot` | fn | ❌ | P4 | 1 | is xid8 visible in snapshot? | Snapshot machinery. |
 | `pg_wal_summary_contents` | fn | ❌ | P4 | 1 | contents of a WAL summary file | WAL internals. |
@@ -940,7 +940,7 @@ implementation strategy in DataFusion.
 | `to_regproc` | fn | 🚧 | P3 | 1 | convert proname to regproc |  |
 | `to_regprocedure` | fn | 🚧 | P3 | 1 | convert proname to regprocedure |  |
 | `to_regrole` | fn | 🚧 | P3 | 1 | convert role name to regrole |  |
-| `to_regtype` | fn | 🚧 | P3 | 1 | convert type name to regtype |  |
+| `to_regtype` | fn | 🔧 | — | 1 | convert type name to regtype | Built-in catalog names and common display names; returns the numeric OID. |
 | `to_regtypemod` | fn | 🚧 | P3 | 1 | convert type name to type modifier |  |
 | `txid_current` | fn | ❌ | P4 | 1 | get current transaction ID | No MVCC transaction IDs. |
 | `txid_current_if_assigned` | fn | ❌ | P4 | 1 | get current transaction ID |  |

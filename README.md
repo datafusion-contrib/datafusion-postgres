@@ -155,6 +155,22 @@ datafusion-postgres-cli \
 datafusion-postgres-cli --csv data:sample.csv
 ```
 
+## Drivers and ORMs
+
+The [driver tests](tests-integration/README.md#real-driver-tests-opt-in) run
+against a live CLI with `pg_catalog` and `information_schema` enabled.
+
+| Driver | Tested operations |
+|---|---|
+| pgJDBC 42.7 | Schema, table, column and type metadata; prepared queries |
+| SQLAlchemy 2 + psycopg 3 | Table reflection, bound queries, recovery from a failed query in a savepoint |
+| Npgsql 10 | Type loading, table and column discovery, prepared queries, connection pool reset |
+| asyncpg 0.32 | Prepared queries, scalar and text array results, connection pool reset |
+
+The tests use a table without keys or indexes. User index definitions are not
+available. asyncpg's recursive type discovery for integer arrays is not yet
+supported.
+
 ## Example Usage
 
 ### Basic Example

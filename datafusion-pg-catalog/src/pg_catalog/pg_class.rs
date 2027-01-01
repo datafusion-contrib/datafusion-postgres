@@ -116,6 +116,7 @@ impl<C: CatalogInfo> PgClassTable<C> {
             oid_field::oid_field("relrewrite", oid_field::kind::REGCLASS, true), // OID of a rule that rewrites this relation
             Field::new("relfrozenxid", DataType::Int32, false), // All transaction IDs before this have been replaced with a permanent ("frozen") transaction ID
             Field::new("relminmxid", DataType::Int32, false), // All Multixact IDs before this have been replaced with a transaction ID
+            Field::new("reloptions", DataType::new_list(DataType::Utf8, true), true),
             Field::new("relpartbound", DataType::Utf8, true),
         ]));
 
@@ -285,6 +286,10 @@ impl<C: CatalogInfo> PgClassTable<C> {
             Arc::new(Int32Array::from_iter(relrewrites.into_iter())),
             Arc::new(Int32Array::from(relfrozenxids)),
             Arc::new(Int32Array::from(relminmxids)),
+            datafusion::arrow::array::new_null_array(
+                &DataType::new_list(DataType::Utf8, true),
+                relpartbound.len(),
+            ),
             Arc::new(StringArray::from(relpartbound)),
         ];
 
